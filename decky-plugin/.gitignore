@@ -1,0 +1,6 @@
+node_modules/
+dist/
+out/
+SaveSync.zip
+py_modules/savesync_core.py
+py_modules/savesync_detect.py

@@ -1,0 +1,12 @@
+services:
+  savesync:
+    build: .
+    container_name: savesync
+    restart: unless-stopped
+    ports:
+      - "8420:8420"
+    environment:
+      SAVESYNC_API_KEY: ${SAVESYNC_API_KEY:?set SAVESYNC_API_KEY in .env}
+      SAVESYNC_KEEP_VERSIONS: "20"
+    volumes:
+      - ./data:/data

@@ -1,0 +1,21 @@
+{
+  "server_url": "http://192.168.1.50:8420",
+  "api_key": "paste-your-api-key-here",
+  "device_name": "gaming-pc",
+  "keep_local_backups": 10,
+  "games": [
+    {
+      "id": "hollow-knight",
+      "name": "Hollow Knight",
+      "path": "%USERPROFILE%/AppData/LocalLow/Team Cherry/Hollow Knight",
+      "include": ["user*.dat"],
+      "exclude": []
+    },
+    {
+      "id": "stardew-valley",
+      "name": "Stardew Valley",
+      "path": "%APPDATA%/StardewValley/Saves",
+      "exclude": []
+    }
+  ]
+}

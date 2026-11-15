@@ -1,0 +1,11 @@
+{
+  "name": "SaveSync",
+  "author": "you",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["saves", "sync", "non-steam"],
+    "description": "Sync non-Steam game saves with a self-hosted SaveSync server.",
+    "image": ""
+  }
+}
