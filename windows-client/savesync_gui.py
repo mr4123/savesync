@@ -46,15 +46,23 @@ def fmt_time(ts: Optional[float]) -> str:
 
 
 def open_folder(path: Path) -> None:
+    """Open a folder in the file manager. Only ever folders: on Windows,
+    os.startfile on a file would *run* it."""
     path = Path(path)
-    while not path.exists() and path.parent != path:
+    while not path.is_dir() and path.parent != path:
         path = path.parent
+    if not path.is_dir():
+        return
     if os.name == "nt":
         os.startfile(str(path))  # type: ignore[attr-defined]
     elif sys.platform == "darwin":
         subprocess.Popen(["open", str(path)])
     else:
         subprocess.Popen(["xdg-open", str(path)])
+
+
+def url_is_http(url: str) -> bool:
+    return url.strip().lower().startswith("http://")
 
 
 def split_patterns(text: str) -> list[str]:
@@ -161,6 +169,8 @@ class SettingsDialog(Dialog):
         self.url = tk.StringVar(value=raw.get("server_url", "http://"))
         self.key = tk.StringVar(value=raw.get("api_key", ""))
         self.device = tk.StringVar(value=raw.get("device_name") or socket.gethostname().lower())
+        self.ca_cert = tk.StringVar(value=raw.get("ca_cert", ""))
+        self.allow_http = bool(raw.get("allow_insecure_http", False))
         self.show_key = tk.BooleanVar(value=False)
 
         rows = [("Server URL", self.url, "e.g. http://192.168.1.50:8420"),
@@ -177,21 +187,38 @@ class SettingsDialog(Dialog):
                 ttk.Checkbutton(self.body, text="Show", variable=self.show_key,
                                 command=lambda: self.key_entry.configure(show="" if self.show_key.get() else "•")
                                 ).grid(row=i * 2 - 1, column=2, padx=(PAD, 0), pady=(PAD, 0))
+        ttk.Label(self.body, text="CA certificate").grid(row=7, column=0, sticky="w", pady=(PAD, 0))
+        ttk.Entry(self.body, textvariable=self.ca_cert, width=48).grid(row=7, column=1, sticky="ew", pady=(PAD, 0))
+        ttk.Button(self.body, text="Browse…", command=self.browse_ca).grid(row=7, column=2, padx=(PAD, 0),
+                                                                          pady=(PAD, 0))
+        ttk.Label(self.body, text="Optional: only for an https:// server with a self-signed certificate",
+                  style="Muted.TLabel").grid(row=8, column=1, sticky="w")
         self.body.columnconfigure(1, weight=1)
         self.result = ttk.Label(self.body, text="", wraplength=420)
         self.result.grid(row=10, column=0, columnspan=3, sticky="w", pady=(PAD, 0))
+        if url_is_http(self.url.get()):
+            ttk.Label(self.body, text="Plain http:// is fine on your home network or a VPN. Anyone on the same "
+                                      "network can read the API key, so use https:// for anything else.",
+                      style="Muted.TLabel", wraplength=420).grid(row=9, column=0, columnspan=3, sticky="w",
+                                                                 pady=(PAD, 0))
         self.config_label = ttk.Label(self.body, text=f"Config file: {app.config_path}", style="Muted.TLabel")
         self.config_label.grid(row=11, column=0, columnspan=3, sticky="w", pady=(PAD, 0))
         self.buttons(("Test connection", self.test, False), ("Cancel", self.destroy, False),
                      ("Save", self.save, True))
         self.show_modal()
 
+    def browse_ca(self) -> None:
+        chosen = filedialog.askopenfilename(parent=self, title="Choose the server's certificate (PEM)",
+                                            filetypes=[("Certificates", "*.pem *.crt *.cer"), ("All files", "*")])
+        if chosen:
+            self.ca_cert.set(chosen.replace("\\", "/"))
+
     def test(self) -> None:
-        url, key = self.url.get().strip(), self.key.get().strip()
+        url, key, ca = self.url.get().strip(), self.key.get().strip(), self.ca_cert.get().strip() or None
         self.result.configure(text="Testing…", style="TLabel")
 
         def work():
-            c = core.ServerClient(url, key, timeout=8)
+            c = core.ServerClient(url, key, timeout=8, ca_cert=ca, allow_insecure_http=self.allow_http)
             info = c.health()
             games = c.games()   # also checks the API key
             return info, games
@@ -209,7 +236,8 @@ class SettingsDialog(Dialog):
 
     def save(self) -> None:
         try:
-            core.save_settings(self.app.config_path, self.url.get(), self.key.get(), self.device.get())
+            core.save_settings(self.app.config_path, self.url.get(), self.key.get(), self.device.get(),
+                               ca_cert=self.ca_cert.get())
         except core.SyncError as e:
             self.result.configure(text=str(e), style="Bad.TLabel")
             return

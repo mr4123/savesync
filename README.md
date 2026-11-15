@@ -101,15 +101,40 @@ The simpler `"path": "..."` form is still supported for manual entries. Use the 
 cd server
 cp .env.example .env
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # paste into .env as SAVESYNC_API_KEY
+id -u; id -g                                                     # put these in .env as PUID / PGID
+mkdir -p data                                                    # must exist and be owned by you
 docker compose up -d --build
 curl http://localhost:8420/api/health
 ```
 
-Data lives in `server/data/` (back this up). The server needs outbound internet access to download the game database from GitHub for detection. Without it, download `manifest.yaml` yourself, put it in `server/data/`, and set `SAVESYNC_MANIFEST_FILE=/data/manifest.yaml`. Settings (env vars): `SAVESYNC_KEEP_VERSIONS` (default 20), `SAVESYNC_MAX_UPLOAD_MB` (default 1024).
+The server refuses to start unless the API key is at least 16 characters and isn't a placeholder.
 
-This uses plain HTTP with an API key, which is fine on a trusted LAN. If you want to sync away from home, put it behind your reverse proxy with HTTPS (Caddy, Traefik, NPM) or reach it over Tailscale/WireGuard. Don't expose port 8420 to the internet directly.
+Data lives in `server/data/` (back this up). The server needs outbound internet access to download the game database from GitHub for detection. Without it, download `manifest.yaml` yourself, put it in `server/data/`, and set `SAVESYNC_MANIFEST_FILE=/data/manifest.yaml`.
 
-Without Docker: `pip install -r requirements.txt && SAVESYNC_API_KEY=... uvicorn app:app --host 0.0.0.0 --port 8420`
+| Env var | Default | |
+| --- | --- | --- |
+| `SAVESYNC_KEEP_VERSIONS` | 20 | Versions kept per game |
+| `SAVESYNC_MAX_UPLOAD_MB` | 512 | Largest archive accepted |
+| `SAVESYNC_MAX_UNPACKED_MB` | 4096 | Largest total size an archive may expand to |
+| `SAVESYNC_AUTH_MAX_FAILS` | 10 | Wrong API keys from one IP before a 5-minute lockout |
+| `SAVESYNC_TLS_CERT` / `SAVESYNC_TLS_KEY` | – | Serve HTTPS directly (see below) |
+
+**Choosing a transport:**
+- **Home network or Tailscale/WireGuard only:** plain `http://` is acceptable. The clients only allow `http://` to private addresses: LAN IPs, `.lan` / `.local` names, Tailscale `100.x` addresses and `*.ts.net`. Anyone on the same network can still read traffic, though.
+- **Anything else:** use HTTPS. Either put the server behind your reverse proxy (Caddy, Traefik, NPM) and change the port mapping to `127.0.0.1:8420:8420`, or let SaveSync serve TLS itself with a self-signed certificate:
+
+  ```bash
+  mkdir -p data/tls
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -days 3650 -nodes \
+    -keyout data/tls/key.pem -out data/tls/cert.pem -subj "/CN=savesync" \
+    -addext "subjectAltName=IP:192.168.1.50,DNS:savesync.lan"     # your server's IP / name
+  ```
+
+  Uncomment the two `SAVESYNC_TLS_*` lines in `docker-compose.yml` and restart. Copy `cert.pem` to each device, then pick it as the **CA certificate** in the Windows app's Settings or the Deck's Server settings, and use `https://` in the URL.
+
+- **Never** forward port 8420 from your router.
+
+Without Docker: `pip install -r requirements.txt && SAVESYNC_API_KEY=... python run.py`
 
 ## 2. Windows client
 
@@ -231,8 +256,32 @@ Example Deck config:
 
 The first sync on a device whose saves differ from the cloud is treated as a conflict on purpose. Pick the device with the progress you want to keep and run `push` there (on the Deck, use **Keep Deck saves**). Then sync the other device: run `pull` (or press **Use cloud saves**), since its saves differ from the cloud too. After that first round, normal syncs just upload or download.
 
+## Security
+
+What protects what:
+
+| Threat | Protection |
+| --- | --- |
+| Someone guessing the API key | 16+ character key enforced, constant-time comparison, per-IP lockout after repeated failures |
+| Eavesdropping | HTTPS (built-in or a reverse proxy). Clients refuse plain `http://` to public addresses unless you set `"allow_insecure_http": true` |
+| API key leaking to another host | Clients never follow redirects and ignore `HTTP(S)_PROXY` environment variables |
+| A malicious or compromised server (or a tampered archive) writing outside your save folders | Archive names are checked on upload and again before extraction: no `..`, absolute paths, drive letters, `:` alternate data streams, reserved names like `CON`, or control characters. Every write is checked to stay inside its save folder, even through symlinks. Symlinked files and folders are never followed or written through |
+| Zip bombs and huge responses | Size limits on the server (`SAVESYNC_MAX_UPLOAD_MB`, `SAVESYNC_MAX_UNPACKED_MB`) and the clients (`max_archive_mb`, `max_unpacked_mb` in the config) |
+| A corrupt download clobbering saves | Archives are unpacked and CRC-checked into a private staging folder before any local file is touched, and the current saves are backed up first |
+| A tampered game database pointing outside your folders | Entries containing `..`, `~` or `:` are dropped on the server and again on the client. Detection only ever *suggests* games; nothing is added without you picking it |
+| Other local users reading your key | `config.json`, `state.json`, backups and staging are created owner-only (`0600`/`0700`) on Linux and the Deck. On Windows they live in your per-user `%APPDATA%` |
+| The server container being used as a foothold | It runs as your uid (not root), with a read-only filesystem, all capabilities dropped, `no-new-privileges`, and memory/process limits. Interactive API docs are disabled |
+
+**What's still on you:**
+- **Keep the API key secret.** Anyone with it can read and overwrite your cloud saves. Older versions stay in version history, so overwrites can be undone. To rotate the key, change `SAVESYNC_API_KEY`, restart the server, and enter the new key on each device.
+- **The API key is stored in plain text** in `config.json`, protected by file permissions only.
+- **The Decky plugin runs as the `deck` user.** Don't add the `root` flag to `plugin.json`.
+- **Behind a reverse proxy, the server sees every client as the proxy's IP.** A brute-force lockout then blocks all devices for 5 minutes.
+
+Optional client config keys: `"ca_cert": "path/to/cert.pem"`, `"allow_insecure_http": false`, `"max_archive_mb": 1024`, `"max_unpacked_mb": 4096`.
+
 ## Ideas for later
 
 * Auto-sync on game launch/exit. Decky can listen for app lifecycle events, and on Windows a launcher wrapper (`savesync-cli sync game && game.exe && savesync-cli sync game`) would do it.
 * Small web UI on the server for browsing and restoring versions.
-* Optional HTTPS / per-device API keys.
+* Per-device API keys (so one device can be revoked without re-keying the others).

@@ -42,6 +42,7 @@ export interface ConfigResponse {
   picker_start?: string;
   server_url?: string;
   device_name?: string;
+  ca_cert?: string;
   has_api_key?: boolean;
   games?: ConfigGame[];
 }
@@ -56,8 +57,10 @@ interface Version {
 type Ok = { ok: boolean; error?: string; message?: string };
 
 export const getConfig = callable<[], ConfigResponse>("get_config");
-const testConnection = callable<[url: string, key: string], Ok & { version?: string; games?: number }>("test_connection");
-const saveSettings = callable<[url: string, key: string, device: string], Ok>("save_settings");
+const testConnection = callable<[url: string, key: string, ca: string], Ok & { version?: string; games?: number }>(
+  "test_connection"
+);
+const saveSettings = callable<[url: string, key: string, device: string, ca: string], Ok>("save_settings");
 const setLocationPath = callable<[gameId: string, index: number, path: string], Ok>("set_location_path");
 const addManualGame = callable<[name: string, gameId: string, locName: string, path: string], Ok & { id?: string }>(
   "add_manual_game"
@@ -97,6 +100,7 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
   const [url, setUrl] = useState("");
   const [key, setKey] = useState("");
   const [device, setDevice] = useState("steam-deck");
+  const [ca, setCa] = useState("");
   const [msg, setMsg] = useState("");
 
   useEffect(() => {
@@ -105,18 +109,19 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
       if (c.ok) {
         setUrl(c.server_url || "http://");
         setDevice(c.device_name || "steam-deck");
+        setCa(c.ca_cert || "");
       }
     });
   }, []);
 
   const test = async () => {
     setMsg("Testing…");
-    const r = await testConnection(url, key);
+    const r = await testConnection(url, key, ca);
     setMsg(r.ok ? `Connected (server ${r.version}, ${r.games} game(s) in the cloud)` : `Failed: ${r.error}`);
   };
 
   const save = async () => {
-    const r = await saveSettings(url, key, device);
+    const r = await saveSettings(url, key, device, ca);
     if (!r.ok) {
       setMsg(r.error ?? "Could not save");
       return;
@@ -149,6 +154,17 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
           onChange={(e) => setDevice(e.target.value)}
           description="Shown in version history"
         />
+        <TextField
+          label="CA certificate (optional)"
+          value={ca}
+          onChange={(e) => setCa(e.target.value)}
+          description="Path to the server's certificate, only for https:// with a self-signed certificate"
+        />
+        {url.trim().toLowerCase().startsWith("http://") && (
+          <DialogBodyText style={{ opacity: 0.7, fontSize: "12px" }}>
+            Plain http:// is fine on your home network or a VPN; use https:// anywhere else.
+          </DialogBodyText>
+        )}
         {msg && <DialogBodyText>{msg}</DialogBodyText>}
         {cfg && <DialogBodyText style={{ opacity: 0.6, fontSize: "12px" }}>{cfg.config_path}</DialogBodyText>}
       </DialogBody>

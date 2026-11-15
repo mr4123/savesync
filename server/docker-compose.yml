@@ -3,10 +3,25 @@ services:
     build: .
     container_name: savesync
     restart: unless-stopped
+    # Runs as your user so ./data stays yours. Create it first:  mkdir -p data
+    user: "${PUID:-1000}:${PGID:-1000}"
     ports:
+      # Use "127.0.0.1:8420:8420" if a reverse proxy on this host terminates TLS.
       - "8420:8420"
     environment:
       SAVESYNC_API_KEY: ${SAVESYNC_API_KEY:?set SAVESYNC_API_KEY in .env}
       SAVESYNC_KEEP_VERSIONS: "20"
+      # Built-in HTTPS (see README): put cert.pem/key.pem in ./data/tls
+      # SAVESYNC_TLS_CERT: /data/tls/cert.pem
+      # SAVESYNC_TLS_KEY: /data/tls/key.pem
     volumes:
       - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 128

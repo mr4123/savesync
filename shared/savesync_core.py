@@ -15,16 +15,33 @@ content hash of the save folder at the moment of the last successful sync.
 
 Before any download replaces local files, the current local saves are zipped
 into a local backup folder, so a wrong pull is always recoverable.
+
+Security model
+--------------
+Archives come from the server, which might be compromised or impersonated, so
+extraction never trusts them: member names are validated (no absolute paths,
+"..", drive letters, alternate data streams, reserved device names), every
+write is checked to stay inside its save folder even through symlinks,
+symlinks are never followed, and size limits stop zip bombs. Files are
+unpacked into a private staging folder first and only moved into place once
+the whole archive has been read and CRC-checked.
+
+The API key is only sent to the configured server: redirects and environment
+proxies are disabled, and plain http:// is refused for public addresses.
 """
 from __future__ import annotations
 
 import fnmatch
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import ssl
+import stat
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -34,10 +51,17 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 GAME_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 LOCATION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,119}$")
+WIN_RESERVED_RE = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(\..*)?$", re.I)
+WIN_BAD_CHARS = set('<>"|?*')
+MAX_MEMBERS = 100_000
+DEFAULT_MAX_ARCHIVE_MB = 1024      # largest archive we'll download or upload
+DEFAULT_MAX_UNPACKED_MB = 4096     # largest total size an archive may expand to
+MAX_ERROR_BODY = 64 * 1024
+IS_POSIX = os.name == "posix"
 
 
 class SyncError(Exception):
@@ -93,6 +117,10 @@ class Config:
     keep_local_backups: int = 10
     timeout: int = 15
     detect: dict = field(default_factory=dict)   # {"install_roots": [...], "prefixes": [...]}
+    ca_cert: Optional[str] = None                # PEM file to trust for https:// (self-signed server)
+    allow_insecure_http: bool = False            # allow http:// to non-private addresses
+    max_archive_mb: int = DEFAULT_MAX_ARCHIVE_MB
+    max_unpacked_mb: int = DEFAULT_MAX_UNPACKED_MB
 
     def game(self, game_id: str) -> GameConfig:
         for g in self.games:
@@ -191,6 +219,10 @@ def load_config(config_path: Path, home: Optional[str] = None) -> Config:
         keep_local_backups=int(raw.get("keep_local_backups", 10)),
         timeout=int(raw.get("timeout", 15)),
         detect=dict(raw.get("detect") or {}),
+        ca_cert=raw.get("ca_cert") or None,
+        allow_insecure_http=bool(raw.get("allow_insecure_http", False)),
+        max_archive_mb=int(raw.get("max_archive_mb", DEFAULT_MAX_ARCHIVE_MB)),
+        max_unpacked_mb=int(raw.get("max_unpacked_mb", DEFAULT_MAX_UNPACKED_MB)),
     )
 
 
@@ -220,18 +252,38 @@ def game_id_for(name: str) -> str:
     return s or "game-" + hashlib.sha1(name.encode()).hexdigest()[:8]
 
 
+def write_private(path: Path, text: str) -> None:
+    """Atomically write a file only the current user can read (it may hold the API key)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if IS_POSIX:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    if IS_POSIX:
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
 def write_raw_config(config_path: Path, raw: dict) -> None:
-    config_path = Path(config_path)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = config_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    os.replace(tmp, config_path)
+    write_private(Path(config_path), json.dumps(raw, indent=2))
 
 
-def save_settings(config_path: Path, server_url: str, api_key: str, device_name: str) -> None:
+def save_settings(config_path: Path, server_url: str, api_key: str, device_name: str,
+                  ca_cert: Optional[str] = None) -> None:
+    """Save connection settings. ca_cert=None leaves it unchanged, "" clears it."""
     server_url, api_key, device_name = server_url.strip().rstrip("/"), api_key.strip(), device_name.strip()
-    if not re.match(r"^https?://[^/\s]+", server_url):
-        raise SyncError("Server URL must look like http://192.168.1.50:8420")
+    config_path = Path(config_path)
+    existing = read_raw_config(config_path) if config_path.exists() else {}
+    check_server_url(server_url, bool(existing.get("allow_insecure_http", False)))
+    if ca_cert:
+        if not expand_path(ca_cert).is_file():
+            raise SyncError(f"CA certificate not found: {ca_cert}")
     if not api_key:
         raise SyncError("API key is required")
     if not device_name:
@@ -242,6 +294,11 @@ def save_settings(config_path: Path, server_url: str, api_key: str, device_name:
     else:
         raw = {"keep_local_backups": 10, "detect": {"install_roots": [], "prefixes": []}, "games": []}
     raw.update(server_url=server_url, api_key=api_key, device_name=device_name)
+    if ca_cert is not None:
+        if ca_cert.strip():
+            raw["ca_cert"] = ca_cert.strip().replace("\\", "/")
+        else:
+            raw.pop("ca_cert", None)
     write_raw_config(config_path, raw)
 
 
@@ -329,17 +386,23 @@ def _matches(rel: str, patterns: list[str]) -> bool:
     return False
 
 
+def _is_link(path: str) -> bool:
+    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda p: False)(path))
+
+
 def collect_location(loc: Location) -> list[tuple[str, Path]]:
     """(path relative to the location, absolute path) for every tracked file."""
     root = loc.path
     if not root.is_dir():
         return []
     out = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+    for dirpath, dirnames, filenames in os.walk(root):   # followlinks=False
+        # Never descend into symlinked/junction folders: they could pull in files
+        # from anywhere on disk (and extraction refuses to write through them).
+        dirnames[:] = sorted(d for d in dirnames if not _is_link(os.path.join(dirpath, d)))
         for fn in filenames:
             full = Path(dirpath) / fn
-            if not full.is_file():
+            if _is_link(str(full)) or not full.is_file():
                 continue
             rel = full.relative_to(root).as_posix()
             if loc.include and not _matches(rel, loc.include):
@@ -378,6 +441,12 @@ def build_zip(files: list[tuple[str, Path]], extra: Optional[list[tuple[zipfile.
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for rel, full in files:
+            try:
+                _safe_member(rel)
+            except SyncError:
+                raise SyncError(f"Can't sync '{rel}': its name isn't valid on every system "
+                                "(reserved name, trailing dot/space, or special characters). "
+                                "Add it to the location's 'Skip files' list.") from None
             zf.write(full, rel)
         for info, data in extra or []:
             zf.writestr(info, data)
@@ -407,15 +476,46 @@ def foreign_members(data: bytes, game: GameConfig) -> list[tuple[zipfile.ZipInfo
 
 
 def _safe_member(name: str) -> str:
-    p = PurePosixPath(name.replace("\\", "/"))
-    if p.is_absolute() or ".." in p.parts or (p.parts and ":" in p.parts[0]):
-        raise SyncError(f"Refusing unsafe path in archive: {name}")
-    return p.as_posix()
+    """Validate an archive member name; returns the normalised relative path."""
+    def bad():
+        raise SyncError(f"Refusing unsafe path in archive: {name!r}")
+    if "\\" in name or "\x00" in name:
+        bad()
+    p = PurePosixPath(name)
+    parts = [x for x in p.parts if x not in ("", ".")]
+    if p.is_absolute() or not parts:
+        bad()
+    for x in parts:
+        if (x == ".." or ":" in x or x != x.rstrip(" .") or WIN_RESERVED_RE.match(x)
+                or any(ord(c) < 32 or ord(c) == 127 for c in x)
+                or (os.name == "nt" and WIN_BAD_CHARS.intersection(x))):
+            bad()
+    return "/".join(parts)
 
 
-def extract_zip(data: bytes, game: GameConfig) -> list[str]:
+def _safe_target(loc: Location, rel: str) -> Path:
+    """Destination for `rel` inside `loc`, refusing anything that resolves outside it
+    (e.g. through a symlinked folder) or that would replace a folder."""
+    target = loc.path.joinpath(*rel.split("/"))
+    root_real = os.path.realpath(loc.path)
+    parent_real = os.path.realpath(target.parent)
+    try:
+        inside = os.path.commonpath([root_real, parent_real]) == root_real
+    except ValueError:   # different drives on Windows
+        inside = False
+    if not inside:
+        raise SyncError(f"Refusing to write outside the save folder: {rel}")
+    if target.is_dir() and not os.path.islink(target):
+        raise SyncError(f"Can't restore '{rel}': a folder with that name exists in {loc.path}")
+    return target
+
+
+def extract_zip(data: bytes, game: GameConfig, staging_root: Optional[Path] = None,
+                max_unpacked: int = DEFAULT_MAX_UNPACKED_MB * 1024 * 1024) -> list[str]:
     """Replace the tracked files with the archive's contents.
 
+    Everything is unpacked (and CRC-checked) into a private staging folder
+    first; local files are only touched once the whole archive is known good.
     Returns the names of archive locations this device has no folder for
     (their files are left on the server and preserved by later uploads)."""
     try:
@@ -423,33 +523,75 @@ def extract_zip(data: bytes, game: GameConfig) -> list[str]:
     except zipfile.BadZipFile as e:
         raise SyncError(f"Downloaded archive is corrupt: {e}") from e
     with zf:
-        bad = zf.testzip()
-        if bad:
-            raise SyncError(f"Downloaded archive is corrupt at {bad}")
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        if len(infos) > MAX_MEMBERS:
+            raise SyncError("Archive has too many files")
+        if sum(i.file_size for i in infos) > max_unpacked:
+            raise SyncError("Archive would expand beyond the size limit (max_unpacked_mb)")
         members, skipped = [], set()
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            routed = _route(game, _safe_member(info.filename))
+        for info in infos:
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise SyncError(f"Refusing symlink in archive: {info.filename!r}")
+            if info.flag_bits & 0x1:
+                raise SyncError("Encrypted archives are not supported")
+            member = _safe_member(info.filename)
+            routed = _route(game, member)
             if routed is None:
-                skipped.add(info.filename.split("/", 1)[0])
+                skipped.add(member.split("/", 1)[0])
             else:
                 members.append((info, routed))
 
-        for _, full in collect_files(game):
-            full.unlink()
-
-        for info, (loc, rel) in members:
-            target = loc.path / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+        # 1. Stage: read every member fully (zipfile verifies CRCs) under a byte budget.
+        root = Path(staging_root) if staging_root else Path(tempfile.gettempdir())
+        root.mkdir(parents=True, exist_ok=True)
+        if IS_POSIX and staging_root:
             try:
-                ts = time.mktime(info.date_time + (0, 0, -1))
-                os.utime(target, (ts, ts))
-            except (OverflowError, ValueError, OSError):
+                os.chmod(root, 0o700)
+            except OSError:
                 pass
+        stage = Path(tempfile.mkdtemp(prefix=f"{game.id}-", dir=root))
+        try:
+            written, staged = 0, []
+            for n, (info, (loc, rel)) in enumerate(members):
+                tmp = stage / f"{n:06d}"
+                try:
+                    with zf.open(info) as src, open(tmp, "wb") as dst:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > max_unpacked:
+                                raise SyncError("Archive expands beyond the size limit (max_unpacked_mb)")
+                            dst.write(chunk)
+                except (zipfile.BadZipFile, zlib_error()) as e:
+                    raise SyncError(f"Downloaded archive is corrupt ({info.filename}): {e}") from None
+                _safe_target(loc, rel)          # fail before touching anything local
+                staged.append((tmp, info, loc, rel))
+
+            # 2. Swap: remove the old tracked files, move the new ones in.
+            for _, full in collect_files(game):
+                full.unlink()
+            for tmp, info, loc, rel in staged:
+                target = _safe_target(loc, rel)  # re-check right before writing
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _safe_target(loc, rel)           # ...and after creating parent folders
+                if os.path.islink(target):
+                    target.unlink()           # replace the link itself, never its target
+                shutil.move(str(tmp), str(target))
+                try:
+                    ts = time.mktime(info.date_time + (0, 0, -1))
+                    os.utime(target, (ts, ts), follow_symlinks=False)
+                except (OverflowError, ValueError, OSError, NotImplementedError):
+                    pass
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
     return sorted(skipped)
+
+
+def zlib_error():
+    import zlib
+    return zlib.error
 
 
 def backup_local(cfg: Config, game: GameConfig, files: list[tuple[str, Path]]) -> Optional[Path]:
@@ -457,6 +599,12 @@ def backup_local(cfg: Config, game: GameConfig, files: list[tuple[str, Path]]) -
         return None
     bdir = cfg.data_dir / "backups" / game.id
     bdir.mkdir(parents=True, exist_ok=True)
+    if IS_POSIX:
+        for d in (cfg.data_dir / "backups", bdir):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
     path = bdir / time.strftime("%Y%m%d-%H%M%S.zip")
     n = 1
     while path.exists():
@@ -473,11 +621,74 @@ def backup_local(cfg: Config, game: GameConfig, files: list[tuple[str, Path]]) -
 # Server API client
 # --------------------------------------------------------------------------
 
+def is_private_host(host: str) -> bool:
+    """LAN/VPN/loopback addresses where plain http:// is acceptable."""
+    h = host.lower().rstrip(".").strip("[]")
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return (h == "localhost" or "." not in h or
+                h.endswith((".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain",
+                            ".localhost", ".ts.net", ".test")))
+    return (ip.is_private or ip.is_loopback or ip.is_link_local
+            or (ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10")))   # Tailscale/CGNAT
+
+
+def check_server_url(url: str, allow_insecure_http: bool = False) -> None:
+    u = urllib.parse.urlsplit(url.strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise SyncError("Server URL must look like http://192.168.1.50:8420 or https://savesync.example.com")
+    if u.username or u.password:
+        raise SyncError("Don't put a username or password in the server URL; use the API key field")
+    if u.query or u.fragment:
+        raise SyncError("The server URL shouldn't contain '?' or '#'")
+    if u.scheme == "http" and not allow_insecure_http and not is_private_host(u.hostname):
+        raise SyncError(
+            f"Refusing plain http:// to {u.hostname}: it looks like a public address, so the API key and "
+            "your saves would travel unencrypted. Use https:// (see the README), or set "
+            "\"allow_insecure_http\": true in the config if you're sure.")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib re-sends the Authorization header on redirects, even to other hosts."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SyncError(f"Server redirected to {newurl}; refusing to follow (it could leak the API key). "
+                        "Put the final address in the server settings.")
+
+
+def _check_version_info(d) -> dict:
+    if not (isinstance(d, dict) and isinstance(d.get("version"), int) and d["version"] > 0
+            and isinstance(d.get("content_hash"), str) and re.fullmatch(r"[0-9a-f]{64}", d["content_hash"])):
+        raise SyncError("Server sent malformed version information")
+    d["device"] = str(d.get("device", ""))[:64]
+    try:
+        d["created_at"] = float(d.get("created_at", 0))
+    except (TypeError, ValueError):
+        d["created_at"] = 0.0
+    try:
+        d["size"] = int(d.get("size", 0))
+    except (TypeError, ValueError):
+        d["size"] = 0
+    return d
+
+
 class ServerClient:
-    def __init__(self, base_url: str, api_key: str, timeout: int = 15):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str, api_key: str, timeout: int = 15, ca_cert: Optional[str] = None,
+                 allow_insecure_http: bool = False, max_bytes: int = DEFAULT_MAX_ARCHIVE_MB * 1024 * 1024):
+        check_server_url(base_url, allow_insecure_http)
+        self.base_url = base_url.strip().rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.max_bytes = max_bytes
+        try:
+            ctx = ssl.create_default_context(cafile=str(expand_path(ca_cert)) if ca_cert else None)
+        except (OSError, ssl.SSLError) as e:
+            raise SyncError(f"Can't load CA certificate {ca_cert}: {e}") from None
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),          # never hand the key to an environment proxy
+            _NoRedirect(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
 
     def _request(self, method: str, path: str, *, query: Optional[dict] = None,
                  data: Optional[bytes] = None, headers: Optional[dict] = None,
@@ -491,12 +702,15 @@ class ServerClient:
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return resp.status, dict(resp.headers), resp.read()
+            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
+                body = resp.read(self.max_bytes + 1)
+                if len(body) > self.max_bytes:
+                    raise SyncError("Server response is larger than max_archive_mb; refusing")
+                return resp.status, dict(resp.headers), body
         except urllib.error.HTTPError as e:
             if e.code == 304:
                 return 304, dict(e.headers), b""
-            body = e.read()
+            body = e.read(MAX_ERROR_BODY)
             try:
                 detail = json.loads(body).get("detail", body.decode(errors="replace"))
             except Exception:
@@ -507,8 +721,17 @@ class ServerClient:
                 return 404, dict(e.headers), body
             if e.code == 401:
                 raise SyncError("Server rejected the API key (401)") from None
-            raise SyncError(f"Server error {e.code}: {detail}") from None
+            if e.code == 429:
+                raise SyncError("Too many failed logins from this address; the server is ignoring it for "
+                                "a few minutes") from None
+            raise SyncError(f"Server error {e.code}: {str(detail)[:500]}") from None
+        except ssl.SSLCertVerificationError as e:
+            raise SyncError(f"Server's HTTPS certificate isn't trusted ({e.verify_message}). For a "
+                            "self-signed certificate, set the CA certificate in settings.") from None
         except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLCertVerificationError):
+                raise SyncError(f"Server's HTTPS certificate isn't trusted ({e.reason.verify_message}). For a "
+                                "self-signed certificate, set the CA certificate in settings.") from None
             raise SyncError(f"Cannot reach server at {self.base_url}: {e.reason}") from None
         except TimeoutError:
             raise SyncError(f"Timed out talking to {self.base_url}") from None
@@ -517,7 +740,10 @@ class ServerClient:
         status, _, body = self._request(method, path, **kw)
         if status == 404:
             return None
-        return json.loads(body)
+        try:
+            return json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise SyncError("Server sent an invalid response (is the URL pointing at SaveSync?)") from None
 
     def health(self) -> dict:
         return self._json("GET", "/api/health")
@@ -534,25 +760,35 @@ class ServerClient:
         return body, new_etag
 
     def games(self) -> list[dict]:
-        return self._json("GET", "/api/games") or []
+        r = self._json("GET", "/api/games") or []
+        return r if isinstance(r, list) else []
 
     def latest(self, game_id: str) -> Optional[dict]:
-        return self._json("GET", f"/api/games/{game_id}/latest")
+        _check_game_id(game_id)
+        r = self._json("GET", f"/api/games/{game_id}/latest")
+        return _check_version_info(r) if r is not None else None
 
     def versions(self, game_id: str) -> list[dict]:
-        return self._json("GET", f"/api/games/{game_id}/versions") or []
+        _check_game_id(game_id)
+        r = self._json("GET", f"/api/games/{game_id}/versions") or []
+        return [_check_version_info(v) for v in r] if isinstance(r, list) else []
 
     def upload(self, game_id: str, name: str, data: bytes, content_hash: str,
                base_version: Optional[int], device: str, force: bool) -> dict:
-        return self._json("POST", f"/api/games/{game_id}/versions", data=data, query={
+        _check_game_id(game_id)
+        if len(data) > self.max_bytes:
+            raise SyncError("Saves are larger than max_archive_mb; raise it in the config if this is expected")
+        return _check_version_info(self._json("POST", f"/api/games/{game_id}/versions", data=data, query={
             "content_hash": content_hash,
             "base_version": base_version,
             "device": device,
             "name": name,
             "force": "true" if force else "false",
-        }, headers={"Content-Type": "application/zip"})
+        }, headers={"Content-Type": "application/zip"}))
 
     def download(self, game_id: str, version: int) -> tuple[bytes, Optional[str]]:
+        _check_game_id(game_id)
+        version = int(version)
         status, headers, body = self._request("GET", f"/api/games/{game_id}/versions/{version}/download")
         if status == 404:
             raise SyncError(f"Version {version} of '{game_id}' not found on server")
@@ -565,6 +801,11 @@ class ServerClient:
 # --------------------------------------------------------------------------
 # Sync engine
 # --------------------------------------------------------------------------
+
+def _check_game_id(game_id: str) -> None:
+    if not GAME_ID_RE.match(game_id or ""):
+        raise SyncError(f"Invalid game id {game_id!r}")
+
 
 def decide(local_hash: Optional[str], server: Optional[dict], state: Optional[dict]) -> str:
     """Pick one of: nothing, in_sync, upload, download, conflict."""
@@ -603,7 +844,9 @@ ACTION_LABELS = {
 class SyncEngine:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.client = ServerClient(cfg.server_url, cfg.api_key, cfg.timeout)
+        self.client = ServerClient(cfg.server_url, cfg.api_key, cfg.timeout, ca_cert=cfg.ca_cert,
+                                   allow_insecure_http=cfg.allow_insecure_http,
+                                   max_bytes=cfg.max_archive_mb * 1024 * 1024)
         self.state_path = cfg.data_dir / "state.json"
 
     # state ---------------------------------------------------------------
@@ -617,10 +860,7 @@ class SyncEngine:
         state = self._load_state()
         state[game_id] = {"version": version, "hash": content_hash,
                           "synced_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        write_private(self.state_path, json.dumps(state, indent=2))
 
     # operations ----------------------------------------------------------
     def status(self, game: GameConfig) -> dict:
@@ -689,7 +929,8 @@ class SyncEngine:
             target = version if version is not None else server["version"]
             data, _ = self.client.download(game.id, target)
             backup = backup_local(self.cfg, game, files)
-            skipped = extract_zip(data, game)
+            skipped = extract_zip(data, game, staging_root=self.cfg.data_dir / "staging",
+                                  max_unpacked=self.cfg.max_unpacked_mb * 1024 * 1024)
             new_hash = hash_files(collect_files(game))
             if skipped:
                 result["skipped_locations"] = skipped

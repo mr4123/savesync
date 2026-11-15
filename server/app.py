@@ -1,22 +1,32 @@
 """SaveSync server: stores versioned save archives per game.
 
 Env vars:
-  SAVESYNC_API_KEY        required; clients send it as "Authorization: Bearer <key>"
-  SAVESYNC_DATA           data directory (default ./data)
-  SAVESYNC_KEEP_VERSIONS  versions kept per game (default 20)
-  SAVESYNC_MAX_UPLOAD_MB  max archive size (default 1024)
+  SAVESYNC_API_KEY          required, 16+ characters; clients send "Authorization: Bearer <key>"
+  SAVESYNC_DATA             data directory (default ./data)
+  SAVESYNC_KEEP_VERSIONS    versions kept per game (default 20)
+  SAVESYNC_MAX_UPLOAD_MB    max archive size (default 512)
+  SAVESYNC_MAX_UNPACKED_MB  max total uncompressed size of an archive (default 4096)
+  SAVESYNC_AUTH_MAX_FAILS   failed logins per IP before a 5-minute lockout (default 10)
+
+Security notes: archives are validated (safe member names, no symlinks, size
+limits) before they are stored, because every other device will extract them.
+The server never extracts archives itself.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import hmac
+import logging
 import os
 import re
 import sqlite3
-import logging
+import stat
+import tempfile
 import threading
 import time
+import zipfile
+from pathlib import PurePosixPath
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Optional
@@ -29,16 +39,32 @@ from manifest import DEFAULT_URL as DEFAULT_MANIFEST_URL, ManifestStore
 DATA_DIR = Path(os.environ.get("SAVESYNC_DATA", "./data")).resolve()
 API_KEY = os.environ.get("SAVESYNC_API_KEY", "")
 KEEP_VERSIONS = max(1, int(os.environ.get("SAVESYNC_KEEP_VERSIONS", "20")))
-MAX_UPLOAD = int(os.environ.get("SAVESYNC_MAX_UPLOAD_MB", "1024")) * 1024 * 1024
+MAX_UPLOAD = int(os.environ.get("SAVESYNC_MAX_UPLOAD_MB", "512")) * 1024 * 1024
+MAX_UNPACKED = int(os.environ.get("SAVESYNC_MAX_UNPACKED_MB", "4096")) * 1024 * 1024
+MAX_MEMBERS = 100_000
+AUTH_MAX_FAILS = max(1, int(os.environ.get("SAVESYNC_AUTH_MAX_FAILS", "10")))
+AUTH_WINDOW = 300      # seconds in which failures are counted
+AUTH_LOCKOUT = 300     # seconds an IP is locked out after too many failures
 
 GAME_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]*$")   # no control characters in device/name
+WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.I)
 
-if not API_KEY:
-    raise SystemExit("SAVESYNC_API_KEY must be set")
+log = logging.getLogger("savesync")
 
+if len(API_KEY) < 16 or API_KEY in ("change-me", "changeme", "paste-your-api-key-here"):
+    raise SystemExit("SAVESYNC_API_KEY must be set to a random value of at least 16 characters.\n"
+                     "Generate one with: python3 -c \"import secrets; print(secrets.token_urlsafe(32))\"")
+
+os.umask(0o077)   # archives and the database are readable by the server user only
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-(DATA_DIR / "archives").mkdir(exist_ok=True)
+for _d in (DATA_DIR / "archives", DATA_DIR / "tmp"):
+    _d.mkdir(exist_ok=True)
+for _stale in (DATA_DIR / "tmp").glob("*.upload"):   # interrupted uploads
+    _stale.unlink(missing_ok=True)
+if not os.access(DATA_DIR, os.W_OK):
+    raise SystemExit(f"Data directory {DATA_DIR} is not writable by uid {os.getuid()}")
 DB_PATH = DATA_DIR / "savesync.db"
 
 MANIFEST = ManifestStore(
@@ -55,7 +81,17 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="SaveSync", version="0.2.0", lifespan=lifespan)
+# No interactive docs/OpenAPI schema: nothing unauthenticated beyond /api/health.
+app = FastAPI(title="SaveSync", version="0.3.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 _write_lock = asyncio.Lock()
 
 
@@ -84,11 +120,74 @@ with closing(db()) as _c, _c:
     """)
 
 
+_auth_failures: dict[str, list[float]] = {}   # ip -> [count, window_start, locked_until]
+_auth_lock = threading.Lock()
+
+
 def require_key(request: Request) -> None:
+    """Constant-time API key check with per-IP lockout after repeated failures.
+
+    Behind a reverse proxy all clients share the proxy's IP, so a lockout
+    applies to everyone until it expires (5 minutes)."""
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _auth_lock:
+        rec = _auth_failures.get(ip)
+        if rec and rec[2] > now:
+            raise HTTPException(429, "Too many failed attempts; try again later",
+                                headers={"Retry-After": str(int(rec[2] - now) + 1)})
     auth = request.headers.get("authorization", "")
     token = auth[7:] if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
-    if not hmac.compare_digest(token.encode(), API_KEY.encode()):
-        raise HTTPException(401, "Invalid API key")
+    if hmac.compare_digest(token.encode("utf-8", "replace"), API_KEY.encode()):
+        with _auth_lock:
+            _auth_failures.pop(ip, None)
+        return
+    with _auth_lock:
+        if len(_auth_failures) > 10_000:   # bound memory under a spray of IPs
+            _auth_failures.clear()
+        rec = _auth_failures.get(ip)
+        if not rec or now - rec[1] > AUTH_WINDOW:
+            rec = [0, now, 0.0]
+        rec[0] += 1
+        if rec[0] >= AUTH_MAX_FAILS:
+            rec[2] = now + AUTH_LOCKOUT
+            log.warning("locking out %s for %ds after %d failed API key attempts", ip, AUTH_LOCKOUT, rec[0])
+        _auth_failures[ip] = rec
+    raise HTTPException(401, "Invalid API key")
+
+
+def check_text(value: Optional[str], what: str) -> Optional[str]:
+    if value is not None and not TEXT_RE.match(value):
+        raise HTTPException(400, f"Invalid characters in {what}")
+    return value
+
+
+def validate_archive(path: Path) -> None:
+    """Reject archives that could hurt a client that extracts them."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_MEMBERS:
+                raise HTTPException(400, "Archive has too many files")
+            total = 0
+            for info in infos:
+                name = info.filename
+                p = PurePosixPath(name)
+                parts = [x for x in p.parts if x not in ("", ".")]
+                if ("\\" in name or p.is_absolute() or not parts or ".." in parts
+                        or any(":" in x or not TEXT_RE.match(x) or x != x.rstrip(" .") or WIN_RESERVED.match(x)
+                               for x in parts)):
+                    raise HTTPException(400, f"Unsafe file name in archive: {name!r}")
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise HTTPException(400, f"Symlinks are not allowed in archives: {name!r}")
+                if info.flag_bits & 0x1:
+                    raise HTTPException(400, "Encrypted archives are not supported")
+                total += info.file_size
+                if total > MAX_UNPACKED:
+                    raise HTTPException(400, "Archive expands to more than the allowed size")
+    except zipfile.BadZipFile:
+        raise HTTPException(400, "Body must be a valid zip archive") from None
 
 
 def check_game_id(game_id: str) -> str:
@@ -194,58 +293,78 @@ async def upload(
     check_game_id(game_id)
     if not HASH_RE.match(content_hash):
         raise HTTPException(400, "content_hash must be a sha256 hex digest")
+    check_text(device, "device")
+    check_text(name, "name")
 
-    declared = int(request.headers.get("content-length") or 0)
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        raise HTTPException(400, "Bad Content-Length") from None
     if declared > MAX_UPLOAD:
         raise HTTPException(413, "Archive too large")
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > MAX_UPLOAD:
-            raise HTTPException(413, "Archive too large")
-    if not body.startswith(b"PK"):
-        raise HTTPException(400, "Body must be a zip archive")
-    zip_sha = hashlib.sha256(body).hexdigest()
 
-    async with _write_lock:
-        with closing(db()) as conn, conn:
-            latest = latest_row(conn, game_id)
-            if latest and not force and base_version != latest["version"]:
-                raise HTTPException(
-                    409,
-                    f"Cloud has v{latest['version']} from '{latest['device']}', "
-                    f"but this upload is based on {('v' + str(base_version)) if base_version else 'nothing'}",
-                )
-            if latest and latest["content_hash"] == content_hash:
-                return row_to_dict(latest)   # identical content: no new version
+    # Stream to a private temp file (not RAM), hashing as we go.
+    fd, tmp_name = tempfile.mkstemp(dir=DATA_DIR / "tmp", suffix=".upload")
+    tmp = Path(tmp_name)
+    try:
+        sha, size = hashlib.sha256(), 0
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    raise HTTPException(413, "Archive too large")
+                sha.update(chunk)
+                f.write(chunk)
+        await asyncio.to_thread(validate_archive, tmp)
+        zip_sha = sha.hexdigest()
+        async with _write_lock:
+            return await asyncio.to_thread(_store_upload, game_id, tmp, size, zip_sha, content_hash,
+                                           device, name, base_version, force)
+    finally:
+        tmp.unlink(missing_ok=True)
 
-            version = (latest["version"] + 1) if latest else 1
-            path = archive_path(game_id, version)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(body)
-            os.replace(tmp, path)
 
-            conn.execute(
-                "INSERT INTO games (game_id, name) VALUES (?, ?) "
-                "ON CONFLICT(game_id) DO UPDATE SET name=excluded.name",
-                (game_id, name or game_id),
+def _store_upload(game_id: str, tmp: Path, size: int, zip_sha: str, content_hash: str, device: str,
+                  name: Optional[str], base_version: Optional[int], force: bool) -> dict:
+    pruned: list[Path] = []
+    with closing(db()) as conn, conn:
+        latest = latest_row(conn, game_id)
+        if latest and not force and base_version != latest["version"]:
+            raise HTTPException(
+                409,
+                f"Cloud has v{latest['version']} from '{latest['device']}', "
+                f"but this upload is based on {('v' + str(base_version)) if base_version else 'nothing'}",
             )
-            conn.execute(
-                "INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (game_id, version, time.time(), device, content_hash, zip_sha, len(body)),
-            )
+        if latest and latest["content_hash"] == content_hash:
+            return row_to_dict(latest)   # identical content: no new version
 
-            # prune old versions
-            old = conn.execute(
-                "SELECT version FROM versions WHERE game_id=? ORDER BY version DESC LIMIT -1 OFFSET ?",
-                (game_id, KEEP_VERSIONS),
-            ).fetchall()
-            for r in old:
-                archive_path(game_id, r["version"]).unlink(missing_ok=True)
-                conn.execute("DELETE FROM versions WHERE game_id=? AND version=?", (game_id, r["version"]))
+        version = (latest["version"] + 1) if latest else 1
+        path = archive_path(game_id, version)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp, path)
 
-            row = conn.execute(
-                "SELECT * FROM versions WHERE game_id=? AND version=?", (game_id, version)
-            ).fetchone()
-            return row_to_dict(row)
+        conn.execute(
+            "INSERT INTO games (game_id, name) VALUES (?, ?) "
+            "ON CONFLICT(game_id) DO UPDATE SET name=excluded.name",
+            (game_id, name or game_id),
+        )
+        conn.execute(
+            "INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (game_id, version, time.time(), device, content_hash, zip_sha, size),
+        )
+
+        # prune old versions
+        old = conn.execute(
+            "SELECT version FROM versions WHERE game_id=? ORDER BY version DESC LIMIT -1 OFFSET ?",
+            (game_id, KEEP_VERSIONS),
+        ).fetchall()
+        for r in old:
+            pruned.append(archive_path(game_id, r["version"]))
+            conn.execute("DELETE FROM versions WHERE game_id=? AND version=?", (game_id, r["version"]))
+
+        row = row_to_dict(conn.execute(
+            "SELECT * FROM versions WHERE game_id=? AND version=?", (game_id, version)
+        ).fetchone())
+    for p in pruned:   # only after the commit succeeded
+        p.unlink(missing_ok=True)
+    return row

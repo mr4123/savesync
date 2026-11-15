@@ -24,6 +24,7 @@ from __future__ import annotations
 import fnmatch
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -39,6 +40,17 @@ import savesync_core as core
 PATTERN_RE = re.compile(r"^<([A-Za-z]+)>(.*)$")
 GLOB_RE = re.compile(r"[*?\[]|<[A-Za-z]+>")
 FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+MAX_MANIFEST_JSON = 256 * 1024 * 1024
+
+
+def pattern_ok(pattern) -> bool:
+    """Manifest entries come from the network: never let one escape its anchor folder."""
+    if not isinstance(pattern, str) or "\x00" in pattern or "\\" in pattern or len(pattern) > 1024:
+        return False
+    segs = pattern.split("/")
+    return not any(seg in ("..", "~") or ":" in seg for seg in segs)
+
+
 MS_STORE_RE = re.compile(r"^<(winLocalAppData|winProgramData)>/Packages/", re.I)
 
 # Folders too generic to ever sync as a whole (lowercase).
@@ -101,7 +113,21 @@ class Manifest:
     """Indexes the manifest so a scan only evaluates games whose folders exist."""
 
     def __init__(self, data: dict):
-        self.games: dict[str, dict] = data["games"]
+        games = data.get("games") if isinstance(data, dict) else None
+        if not isinstance(games, dict):
+            raise core.SyncError("Game database is malformed")
+        # keep only well-formed entries with safe patterns
+        self.games: dict[str, dict] = {}
+        for name, g in games.items():
+            if not isinstance(name, str) or not isinstance(g, dict) or not isinstance(g.get("f"), list):
+                continue
+            files = [[p, o] for p, o in (e for e in g["f"] if isinstance(e, list) and len(e) == 2)
+                     if pattern_ok(p) and (o is None or (isinstance(o, list) and all(isinstance(x, str) for x in o)))]
+            if files:
+                self.games[name[:200]] = {"f": files,
+                                          "i": [d for d in g.get("i", []) if isinstance(d, str) and pattern_ok(d)
+                                                and "/" not in d and d not in ("", ".")],
+                                          "s": g.get("s") if isinstance(g.get("s"), int) else None}
         self.tries: dict[str, _Trie] = {}
         self.by_install: dict[str, set[str]] = {}
         self.slow: set[str] = set()
@@ -134,7 +160,14 @@ class Manifest:
 
     @classmethod
     def from_gzip(cls, blob: bytes) -> "Manifest":
-        return cls(json.loads(gzip.decompress(blob)))
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(blob)) as f:
+                raw = f.read(MAX_MANIFEST_JSON + 1)
+            if len(raw) > MAX_MANIFEST_JSON:
+                raise core.SyncError("Game database is unexpectedly large")
+            return cls(json.loads(raw))
+        except (OSError, EOFError, ValueError) as e:
+            raise core.SyncError(f"Game database is corrupt: {e}") from None
 
 
 def fetch_manifest(cfg: core.Config, client: core.ServerClient, log: Callable[[str], None] = print) -> Manifest:
@@ -454,8 +487,8 @@ def _evaluate(name: str, g: dict, ctx: Context, fs: FS) -> Optional[dict]:
         if not m:
             continue
         ph, rest = m.group(1), m.group(2)
-        if MS_STORE_RE.search(pattern):
-            continue   # Microsoft Store / Game Pass containers: not portable
+        if MS_STORE_RE.search(pattern) or not pattern_ok(pattern):
+            continue   # Microsoft Store containers aren't portable; unsafe patterns are never used
         comps = rest.split("/")
         head_suffix, tail = comps[0], [c for c in comps[1:] if c]
 
@@ -566,7 +599,7 @@ def detect(manifest: Manifest, contexts: list[Context], steam_ids: set[str],
             if r is None:
                 continue
             gid = game_id_for(name)
-            steam_id = str(g.get("s", ""))
+            steam_id = str(g.get("s") or "")
             # A Steam game's own prefix, or (outside prefixes) a Steam install of this game.
             via_steam = bool(ctx.steam_appid) or (
                 ctx.label in ("Windows", "Linux (native)") and bool(steam_id) and steam_id in steam_ids)
@@ -615,7 +648,5 @@ def add_to_config(config_path: Path, candidates: list[dict], home: Optional[str]
         existing.add(c["id"])
         added.append(c["id"])
     raw["games"] = games
-    tmp = config_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    os.replace(tmp, config_path)
+    core.write_raw_config(config_path, raw)
     return added

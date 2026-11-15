@@ -24,12 +24,13 @@ log = logging.getLogger("savesync.manifest")
 
 DEFAULT_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
 REFRESH_SECONDS = 24 * 3600
+MAX_MANIFEST_BYTES = 200 * 1024 * 1024   # upstream is ~18 MB
 
 
 def compact(raw: dict) -> dict:
     games = {}
     for name, g in raw.items():
-        if not isinstance(g, dict):
+        if not isinstance(g, dict) or not isinstance(name, str):
             continue
         entries = []
         for pattern, meta in (g.get("files") or {}).items():
@@ -40,6 +41,8 @@ def compact(raw: dict) -> dict:
             pattern = str(pattern).replace("\\", "/")
             if not pattern.startswith("<"):
                 continue  # absolute paths like C:/... can't be mapped between devices
+            if any(seg in ("..", "~") or ":" in seg for seg in pattern.split("/")) or "\x00" in pattern:
+                continue  # never let a manifest entry point outside its anchor folder
             conds = meta.get("when") or []
             if pattern.startswith("<root>"):
                 # <root> means the store's root; for Steam that's Steam Cloud's userdata.
@@ -101,8 +104,12 @@ class ManifestStore:
                     if self.ready and meta.get("upstream_etag"):
                         req.add_header("If-None-Match", meta["upstream_etag"])
                     try:
+                        if not self.url.lower().startswith("https://"):
+                            raise ValueError("SAVESYNC_MANIFEST_URL must be https://")
                         with urllib.request.urlopen(req, timeout=300) as resp:
-                            text = resp.read()
+                            text = resp.read(MAX_MANIFEST_BYTES + 1)
+                            if len(text) > MAX_MANIFEST_BYTES:
+                                raise ValueError("manifest download is unexpectedly large")
                             upstream_etag = resp.headers.get("ETag")
                     except urllib.error.HTTPError as e:
                         if e.code == 304:
@@ -118,7 +125,10 @@ class ManifestStore:
 
                 t0 = time.time()
                 loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-                data = compact(yaml.load(text, Loader=loader))
+                parsed = yaml.load(text, Loader=loader)   # Safe loader: plain data only
+                if not isinstance(parsed, dict):
+                    raise ValueError("manifest is not a mapping")
+                data = compact(parsed)
                 blob = gzip.compress(json.dumps(data, separators=(",", ":")).encode(), 6)
                 tmp = self.path.with_suffix(".tmp")
                 tmp.write_bytes(blob)

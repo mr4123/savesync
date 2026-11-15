@@ -1,4 +1,8 @@
-"""Decky Loader backend for SaveSync. Wraps the shared savesync_core module."""
+"""Decky Loader backend for SaveSync. Wraps the shared savesync_core module.
+
+Runs as the deck user (plugin.json has no "root" flag); keep it that way, the
+plugin never needs elevated rights.
+"""
 import asyncio
 import json
 import os
@@ -170,13 +174,17 @@ class Plugin:
                 "picker_start": compat if os.path.isdir(compat) else home,
                 "server_url": "" if example else raw.get("server_url", ""),
                 "device_name": raw.get("device_name") or "steam-deck",
+                "ca_cert": raw.get("ca_cert", ""),
                 "has_api_key": bool(raw.get("api_key")) and raw.get("api_key") != core.EXAMPLE_CONFIG["api_key"],
                 "games": games}
 
-    async def test_connection(self, server_url: str, api_key: str) -> dict:
+    async def test_connection(self, server_url: str, api_key: str, ca_cert: str = "") -> dict:
         def work():
-            key = api_key or core.read_raw_config(core.Path(CONFIG_PATH)).get("api_key", "")
-            c = core.ServerClient(server_url, key, timeout=8)
+            raw = core.read_raw_config(core.Path(CONFIG_PATH))
+            key = api_key or raw.get("api_key", "")
+            ca = core.expand_path(ca_cert, decky.DECKY_USER_HOME) if ca_cert.strip() else None
+            c = core.ServerClient(server_url, key, timeout=8, ca_cert=str(ca) if ca else None,
+                                  allow_insecure_http=bool(raw.get("allow_insecure_http", False)))
             info = c.health()
             return {"ok": True, "version": info.get("version"), "games": len(c.games())}
         try:
@@ -184,13 +192,16 @@ class Plugin:
         except Exception as e:
             return _err(e)
 
-    async def save_settings(self, server_url: str, api_key: str, device_name: str) -> dict:
-        """Empty api_key keeps the current one."""
+    async def save_settings(self, server_url: str, api_key: str, device_name: str, ca_cert: str = "") -> dict:
+        """Empty api_key keeps the current one; empty ca_cert clears it."""
         def work():
             key = api_key
             if not key:
                 key = core.read_raw_config(core.Path(CONFIG_PATH)).get("api_key", "")
-            core.save_settings(core.Path(CONFIG_PATH), server_url, key, device_name)
+            ca = _tilde(ca_cert) if ca_cert.strip() else ""
+            if ca and not core.expand_path(ca, decky.DECKY_USER_HOME).is_file():
+                raise core.SyncError(f"CA certificate not found: {ca_cert}")
+            core.save_settings(core.Path(CONFIG_PATH), server_url, key, device_name, ca_cert=ca)
             return {"ok": True}
         try:
             return await asyncio.to_thread(work)
@@ -253,8 +264,12 @@ class Plugin:
     async def _main(self):
         os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
         if not os.path.exists(CONFIG_PATH):
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(DECK_EXAMPLE, f, indent=2)
+            core.write_raw_config(core.Path(CONFIG_PATH), DECK_EXAMPLE)
+        else:
+            try:   # tighten permissions on configs written by older versions (holds the API key)
+                os.chmod(CONFIG_PATH, 0o600)
+            except OSError:
+                pass
             decky.logger.info(f"Wrote example config to {CONFIG_PATH}")
         decky.logger.info(f"SaveSync loaded (core {core.__version__}), config: {CONFIG_PATH}")
 
