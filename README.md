@@ -2,6 +2,8 @@
 
 Self-hosted, Steam-Cloud-style save syncing for non-Steam games between a Windows PC and a Steam Deck. Syncs are manual: you run them yourself. Quit on one device, press **Sync**, then press **Sync** on the other.
 
+> **Setting it up for the first time?** Follow the step-by-step **[setup guide](docs/SETUP.md)**. It covers the server, the Windows app, the Deck plugin, your first sync and troubleshooting. This README is the reference.
+
 ```
  Windows PC                     Home lab                      Steam Deck
  SaveSync.exe  ── HTTP ──▶  SaveSync server  ◀── HTTP ──  Decky plugin (QAM panel)
