@@ -16,20 +16,27 @@ _last_scan: dict[str, dict] = {}   # candidate key -> candidate, from the latest
 CONFIG_PATH = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "config.json")
 
 # Typical Proton prefix layout, used in the example config written on first run.
-DECK_EXAMPLE = dict(core.EXAMPLE_CONFIG)
-DECK_EXAMPLE["device_name"] = "steam-deck"
-DECK_EXAMPLE["games"] = [{
-    "id": "example-game",
-    "name": "Example Game",
-    "path": "~/.local/share/Steam/steamapps/compatdata/<APPID>/pfx/drive_c/users/steamuser/AppData/Roaming/ExampleGame",
-    "include": [],
-    "exclude": ["*.log"],
-}]
+# First-run config: no server yet, so the panel opens on "Server settings".
+DECK_EXAMPLE = {"device_name": "steam-deck", "keep_local_backups": 10,
+                "detect": {"install_roots": [], "prefixes": []}, "games": []}
 
 
 def _engine() -> core.SyncEngine:
     cfg = core.load_config(core.Path(CONFIG_PATH), home=decky.DECKY_USER_HOME)
     return core.SyncEngine(cfg)
+
+
+def _tilde(path: str) -> str:
+    home = decky.DECKY_USER_HOME.rstrip("/")
+    path = path.strip()
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def _nearest_existing(path: str) -> str:
+    p = core.Path(path)
+    while not p.is_dir() and p.parent != p:
+        p = p.parent
+    return str(p)
 
 
 def _err(e: Exception) -> dict:
@@ -139,6 +146,108 @@ class Plugin:
             return await asyncio.to_thread(work)
         except Exception as e:
             decky.logger.exception("add_games failed")
+            return _err(e)
+
+    # ---- settings & editing (so the config never needs hand-editing) ----
+
+    async def get_config(self) -> dict:
+        try:
+            raw = core.read_raw_config(core.Path(CONFIG_PATH))
+        except core.SyncError as e:
+            return _err(e)
+        home = decky.DECKY_USER_HOME.rstrip("/")
+        games = []
+        for g in raw.get("games", []):
+            locs = g.get("locations") or [{"name": "", "path": g.get("path", ""), "include": g.get("include") or []}]
+            games.append({"id": g.get("id"), "name": g.get("name") or g.get("id"),
+                          "locations": [{"name": l.get("name", ""), "path": l.get("path", ""),
+                                         "abs": str(core.expand_path(l.get("path", ""), home)),
+                                         "start": _nearest_existing(str(core.expand_path(l.get("path", "") or "~", home))),
+                                         "include": l.get("include") or []} for l in locs]})
+        example = raw.get("server_url") == core.EXAMPLE_CONFIG["server_url"]
+        compat = os.path.join(home, ".local/share/Steam/steamapps/compatdata")
+        return {"ok": True, "config_path": CONFIG_PATH, "home": home,
+                "picker_start": compat if os.path.isdir(compat) else home,
+                "server_url": "" if example else raw.get("server_url", ""),
+                "device_name": raw.get("device_name") or "steam-deck",
+                "has_api_key": bool(raw.get("api_key")) and raw.get("api_key") != core.EXAMPLE_CONFIG["api_key"],
+                "games": games}
+
+    async def test_connection(self, server_url: str, api_key: str) -> dict:
+        def work():
+            key = api_key or core.read_raw_config(core.Path(CONFIG_PATH)).get("api_key", "")
+            c = core.ServerClient(server_url, key, timeout=8)
+            info = c.health()
+            return {"ok": True, "version": info.get("version"), "games": len(c.games())}
+        try:
+            return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    async def save_settings(self, server_url: str, api_key: str, device_name: str) -> dict:
+        """Empty api_key keeps the current one."""
+        def work():
+            key = api_key
+            if not key:
+                key = core.read_raw_config(core.Path(CONFIG_PATH)).get("api_key", "")
+            core.save_settings(core.Path(CONFIG_PATH), server_url, key, device_name)
+            return {"ok": True}
+        try:
+            return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    async def set_location_path(self, game_id: str, index: int, path: str) -> dict:
+        def work():
+            cfg_path = core.Path(CONFIG_PATH)
+            g = dict(core.get_raw_game(cfg_path, game_id))
+            p = _tilde(path)
+            if g.get("locations"):
+                locs = [dict(l) for l in g["locations"]]
+                locs[int(index)]["path"] = p
+                g["locations"] = locs
+            else:
+                g["path"] = p
+            core.upsert_game(cfg_path, g, replace_id=game_id, home=decky.DECKY_USER_HOME)
+            return {"ok": True}
+        try:
+            return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    async def add_manual_game(self, name: str, game_id: str, location_name: str, path: str) -> dict:
+        def work():
+            gid = (game_id or "").strip() or core.game_id_for(name)
+            game = {"id": gid, "name": name.strip() or gid,
+                    "locations": [{"name": (location_name or "Saves").strip(), "path": _tilde(path)}]}
+            core.upsert_game(core.Path(CONFIG_PATH), game, home=decky.DECKY_USER_HOME)
+            return {"ok": True, "id": gid}
+        try:
+            return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    async def remove_game(self, game_id: str) -> dict:
+        try:
+            await asyncio.to_thread(core.remove_game, core.Path(CONFIG_PATH), game_id)
+            return {"ok": True}
+        except Exception as e:
+            return _err(e)
+
+    async def list_versions(self, game_id: str) -> dict:
+        try:
+            versions = await asyncio.to_thread(lambda: _engine().client.versions(game_id))
+            return {"ok": True, "versions": versions}
+        except Exception as e:
+            return _err(e)
+
+    async def restore_version(self, game_id: str, version: int) -> dict:
+        def work():
+            engine = _engine()
+            return engine.sync(engine.cfg.game(game_id), mode="pull", version=int(version))
+        try:
+            return {"ok": True, **(await asyncio.to_thread(work))}
+        except Exception as e:
             return _err(e)
 
     async def _main(self):

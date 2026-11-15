@@ -30,12 +30,7 @@ import savesync_core as core  # noqa: E402
 import savesync_detect as detect  # noqa: E402
 
 
-def default_config_path() -> Path:
-    if env := os.environ.get("SAVESYNC_CONFIG"):
-        return Path(env)
-    if os.name == "nt":
-        return Path(os.environ.get("APPDATA", Path.home())) / "SaveSync" / "config.json"
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "savesync" / "config.json"
+default_config_path = core.default_config_path
 
 
 def fmt_time(ts: float) -> str:

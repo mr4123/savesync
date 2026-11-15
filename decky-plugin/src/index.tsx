@@ -11,6 +11,7 @@ import {
 import { callable, definePlugin, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaCloudUploadAlt } from "react-icons/fa";
+import { AddGameSection, drafts, ManageGame, SettingsModal } from "./manage";
 
 type Action = "nothing" | "in_sync" | "upload" | "download" | "conflict" | "error";
 
@@ -192,6 +193,12 @@ function describe(g: GameStatus): string {
 function Content() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [expanded, setExpandedState] = useState<string | null>(drafts.expanded);
+  const setExpanded = (id: string | null) => {
+    drafts.expanded = id;
+    setExpandedState(id);
+  };
+  const openSettings = () => showModal(<SettingsModal onSaved={refresh} />);
 
   const refresh = async () => {
     setBusy("refresh");
@@ -263,7 +270,19 @@ function Content() {
     return (
       <PanelSection title="SaveSync">
         <PanelSectionRow>
-          <Field label="Setup needed" description={`${status.error}\n\nEdit: ${status.config_path}`} />
+          <Field
+            label="Setup needed"
+            description={
+              /missing 'server_url'|missing 'api_key'/.test(status.error ?? "")
+                ? "Enter your SaveSync server's address and API key to get started."
+                : status.error
+            }
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={openSettings}>
+            Server settings…
+          </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={refresh} disabled={busy !== null}>
@@ -320,16 +339,30 @@ function Content() {
               </ButtonItem>
             </PanelSectionRow>
           )}
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => setExpanded(expanded === g.id ? null : g.id)} disabled={busy !== null}>
+              {expanded === g.id ? "Hide options" : "Folders & versions…"}
+            </ButtonItem>
+          </PanelSectionRow>
+          {expanded === g.id && <ManageGame gameId={g.id} onChanged={refresh} />}
         </PanelSection>
       ))}
       {games.length === 0 && (
         <PanelSection>
           <PanelSectionRow>
-            <Field description="No games configured yet. Use Scan for games below, or add them to the config file." />
+            <Field description="No games yet. Use Scan for games below, or add one by hand." />
           </PanelSectionRow>
         </PanelSection>
       )}
       <ScanSection onAdded={refresh} disabled={busy !== null} />
+      <AddGameSection onAdded={refresh} disabled={busy !== null} />
+      <PanelSection title="Settings">
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={openSettings} description={status?.server}>
+            Server settings…
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
     </>
   );
 }

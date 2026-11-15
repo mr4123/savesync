@@ -417,10 +417,7 @@ def default_contexts(home: Optional[str] = None, detect_cfg: Optional[dict] = No
 # Evaluation
 # --------------------------------------------------------------------------
 
-def game_id_for(name: str) -> str:
-    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
-    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:64].strip("-")
-    return s or "game-" + hashlib.sha1(name.encode()).hexdigest()[:8]
+game_id_for = core.game_id_for
 
 
 def location_name(key: str) -> str:

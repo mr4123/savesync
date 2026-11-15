@@ -127,18 +127,48 @@ def expand_path(raw: str, home: Optional[str] = None) -> Path:
     return Path(s)
 
 
-def load_config(config_path: Path, home: Optional[str] = None) -> Config:
+def parse_game(g: dict, home: Optional[str] = None) -> GameConfig:
+    """Validate one game entry from config.json and turn it into a GameConfig."""
+    gid = str(g.get("id", "")).strip()
+    if not GAME_ID_RE.match(gid):
+        raise SyncError(f"Invalid game id '{gid}': use lowercase letters, digits, '.', '_' or '-'")
+    if g.get("locations"):
+        locs = []
+        for loc in g["locations"]:
+            lname = str(loc.get("name", ""))
+            if not LOCATION_NAME_RE.match(lname) or lname.endswith((" ", ".")):
+                raise SyncError(f"Game '{gid}': invalid location name '{lname}' "
+                                "(letters, digits, space, '.', '_', '-'; must start with a letter or digit)")
+            if any(l.name.lower() == lname.lower() for l in locs):
+                raise SyncError(f"Game '{gid}': duplicate location name '{lname}'")
+            if not str(loc.get("path", "")).strip():
+                raise SyncError(f"Game '{gid}': location '{lname}' has no folder")
+            locs.append(Location(lname, expand_path(loc["path"], home),
+                                 list(loc.get("include") or []), list(loc.get("exclude") or [])))
+    elif str(g.get("path", "")).strip():
+        locs = [Location("", expand_path(g["path"], home),
+                         list(g.get("include") or []), list(g.get("exclude") or []))]
+    else:
+        raise SyncError(f"Game '{gid}' needs a folder ('path' or 'locations')")
+    return GameConfig(id=gid, name=str(g.get("name") or gid), locations=locs)
+
+
+def read_raw_config(config_path: Path) -> dict:
     config_path = Path(config_path)
     if not config_path.exists():
         raise SyncError(f"Config not found: {config_path}")
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        return json.loads(config_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         raise SyncError(
             f"Config is not valid JSON ({config_path}): {e}. "
             "Tip: use forward slashes in Windows paths, or escape backslashes as \\\\."
         ) from e
 
+
+def load_config(config_path: Path, home: Optional[str] = None) -> Config:
+    config_path = Path(config_path)
+    raw = read_raw_config(config_path)
     for key in ("server_url", "api_key", "device_name"):
         if not raw.get(key):
             raise SyncError(f"Config is missing '{key}'")
@@ -146,30 +176,11 @@ def load_config(config_path: Path, home: Optional[str] = None) -> Config:
     games = []
     seen = set()
     for g in raw.get("games", []):
-        gid = str(g.get("id", "")).strip()
-        if not GAME_ID_RE.match(gid):
-            raise SyncError(f"Invalid game id '{gid}': use lowercase letters, digits, '.', '_' or '-'")
-        if gid in seen:
-            raise SyncError(f"Duplicate game id '{gid}'")
-        seen.add(gid)
-        if g.get("locations"):
-            locs = []
-            for loc in g["locations"]:
-                lname = str(loc.get("name", ""))
-                if not LOCATION_NAME_RE.match(lname) or lname.endswith((" ", ".")):
-                    raise SyncError(f"Game '{gid}': invalid location name '{lname}'")
-                if any(l.name.lower() == lname.lower() for l in locs):
-                    raise SyncError(f"Game '{gid}': duplicate location name '{lname}'")
-                if not loc.get("path"):
-                    raise SyncError(f"Game '{gid}': location '{lname}' has no 'path'")
-                locs.append(Location(lname, expand_path(loc["path"], home),
-                                     list(loc.get("include") or []), list(loc.get("exclude") or [])))
-        elif g.get("path"):
-            locs = [Location("", expand_path(g["path"], home),
-                             list(g.get("include") or []), list(g.get("exclude") or []))]
-        else:
-            raise SyncError(f"Game '{gid}' needs a 'path' or 'locations'")
-        games.append(GameConfig(id=gid, name=g.get("name") or gid, locations=locs))
+        game = parse_game(g, home)
+        if game.id in seen:
+            raise SyncError(f"Duplicate game id '{game.id}'")
+        seen.add(game.id)
+        games.append(game)
 
     return Config(
         server_url=raw["server_url"].rstrip("/"),
@@ -183,9 +194,123 @@ def load_config(config_path: Path, home: Optional[str] = None) -> Config:
     )
 
 
+def default_config_path() -> Path:
+    """%APPDATA%/SaveSync/config.json on Windows, ~/.config/savesync/config.json elsewhere."""
+    if os.environ.get("SAVESYNC_CONFIG"):
+        return Path(os.environ["SAVESYNC_CONFIG"])
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA", str(Path.home()))) / "SaveSync" / "config.json"
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "savesync" / "config.json"
+
+
 def write_example_config(config_path: Path) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(EXAMPLE_CONFIG, indent=2), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# Config editing (used by the GUI and the Decky plugin)
+# --------------------------------------------------------------------------
+
+def game_id_for(name: str) -> str:
+    """Stable game id from a display name, e.g. 'Hollow Knight' -> 'hollow-knight'."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:64].strip("-")
+    return s or "game-" + hashlib.sha1(name.encode()).hexdigest()[:8]
+
+
+def write_raw_config(config_path: Path, raw: dict) -> None:
+    config_path = Path(config_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    os.replace(tmp, config_path)
+
+
+def save_settings(config_path: Path, server_url: str, api_key: str, device_name: str) -> None:
+    server_url, api_key, device_name = server_url.strip().rstrip("/"), api_key.strip(), device_name.strip()
+    if not re.match(r"^https?://[^/\s]+", server_url):
+        raise SyncError("Server URL must look like http://192.168.1.50:8420")
+    if not api_key:
+        raise SyncError("API key is required")
+    if not device_name:
+        raise SyncError("Device name is required")
+    config_path = Path(config_path)
+    if config_path.exists():
+        raw = read_raw_config(config_path)
+    else:
+        raw = {"keep_local_backups": 10, "detect": {"install_roots": [], "prefixes": []}, "games": []}
+    raw.update(server_url=server_url, api_key=api_key, device_name=device_name)
+    write_raw_config(config_path, raw)
+
+
+def get_raw_game(config_path: Path, game_id: str) -> dict:
+    for g in read_raw_config(config_path).get("games", []):
+        if g.get("id") == game_id:
+            return g
+    raise SyncError(f"Unknown game '{game_id}'")
+
+
+def forget_sync_state(data_dir: Path, game_id: str) -> None:
+    """Make the next sync of this game behave like a first sync (conflicts instead of overwrites)."""
+    path = Path(data_dir) / "state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    if state.pop(game_id, None) is not None:
+        write_raw_config(path, state)
+
+
+def _locations_key(g: dict) -> str:
+    if g.get("locations"):
+        locs = g["locations"]
+    else:
+        locs = [{"name": "", "path": g.get("path"), "include": g.get("include"), "exclude": g.get("exclude")}]
+    return json.dumps([[l.get("name"), l.get("path"), l.get("include") or [], l.get("exclude") or []]
+                       for l in locs], sort_keys=True)
+
+
+def upsert_game(config_path: Path, game: dict, replace_id: Optional[str] = None,
+                home: Optional[str] = None) -> GameConfig:
+    """Add a game (replace_id=None) or replace an existing one. Validates first.
+
+    If the folders of an existing game change, its sync state is reset so the
+    next sync can't silently upload the new folder over the cloud copy."""
+    parsed = parse_game(game, home)
+    config_path = Path(config_path)
+    raw = read_raw_config(config_path)
+    games = raw.setdefault("games", [])
+    idx = next((i for i, g in enumerate(games) if g.get("id") == replace_id), None) if replace_id else None
+    if replace_id and idx is None:
+        raise SyncError(f"Unknown game '{replace_id}'")
+    if any(g.get("id") == parsed.id for i, g in enumerate(games) if i != idx):
+        raise SyncError(f"A game with id '{parsed.id}' already exists")
+    entry = {k: v for k, v in game.items() if v not in (None, "")}
+    if idx is None:
+        games[:] = [g for g in games if g.get("id") != EXAMPLE_CONFIG["games"][0]["id"]]
+        games.append(entry)
+    else:
+        old = games[idx]
+        games[idx] = entry
+        if replace_id != parsed.id or _locations_key(old) != _locations_key(entry):
+            forget_sync_state(config_path.parent, replace_id)
+            forget_sync_state(config_path.parent, parsed.id)
+    write_raw_config(config_path, raw)
+    return parsed
+
+
+def remove_game(config_path: Path, game_id: str) -> None:
+    """Remove a game from this device's config. Cloud versions stay on the server."""
+    config_path = Path(config_path)
+    raw = read_raw_config(config_path)
+    before = len(raw.get("games", []))
+    raw["games"] = [g for g in raw.get("games", []) if g.get("id") != game_id]
+    if len(raw["games"]) == before:
+        raise SyncError(f"Unknown game '{game_id}'")
+    write_raw_config(config_path, raw)
+    forget_sync_state(config_path.parent, game_id)
 
 
 # --------------------------------------------------------------------------
@@ -407,6 +532,9 @@ class ServerClient:
         if status == 404:
             raise SyncError("This server doesn't support game detection; update the server")
         return body, new_etag
+
+    def games(self) -> list[dict]:
+        return self._json("GET", "/api/games") or []
 
     def latest(self, game_id: str) -> Optional[dict]:
         return self._json("GET", f"/api/games/{game_id}/latest")

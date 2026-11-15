@@ -4,15 +4,15 @@ Self-hosted, Steam-Cloud-style save syncing for non-Steam games between a Window
 
 ```
  Windows PC                     Home lab                      Steam Deck
- savesync.exe  ── HTTP ──▶  SaveSync server  ◀── HTTP ──  Decky plugin (QAM panel)
- (CLI)                      (Docker, FastAPI)               (same Python sync core)
+ SaveSync.exe  ── HTTP ──▶  SaveSync server  ◀── HTTP ──  Decky plugin (QAM panel)
+ (desktop app + CLI)        (Docker, FastAPI)               (same Python sync core)
 ```
 
 | Folder | What it is |
 | --- | --- |
 | `server/` | FastAPI server. Stores versioned zip archives per game in SQLite + files. |
 | `shared/savesync_core.py` | Sync logic used by both clients (stdlib only). |
-| `windows-client/` | Command-line client; can be built into a standalone `savesync.exe`. |
+| `windows-client/` | Desktop app (`SaveSync.exe`) and command-line client (`savesync-cli.exe`). |
 | `decky-plugin/` | Decky Loader plugin: Quick Access panel with per-game status and sync buttons. |
 
 ## How syncing decides what to do
@@ -32,7 +32,7 @@ Each device has its own save path for a game. Only the game `id` has to match. T
 
 ## Automatic save detection
 
-Run `savesync detect` on Windows, or press **Scan for games** on the Deck. SaveSync finds installed games and their save folders, then lets you pick which to add.
+Press **Scan for games…** in the Windows app (or run `savesync-cli detect`), or **Scan for games** on the Deck. SaveSync finds installed games and their save folders, then lets you pick which to add.
 
 **Where the data comes from:** the [Ludusavi community manifest](https://github.com/mtkennerly/ludusavi-manifest), which lists save locations for about 20,000 games (built from PCGamingWiki). SaveSync uses only that *data*, not Ludusavi's backup format. Your server downloads it, compacts it to about 700 KB, and refreshes it daily. Clients fetch it from the server and cache a copy locally.
 
@@ -60,7 +60,7 @@ Both devices detect the same location name from the same manifest, so their file
 - **Microsoft Store / Game Pass containers** are skipped.
 
 **Limitations:**
-- Games missing from the manifest, or that keep saves in the registry, need a manual entry (see below).
+- Games missing from the manifest, or that keep saves in the registry, need a manual entry: **Add game…** in the Windows app, **Add game manually…** on the Deck. If a detected folder is wrong, use **Edit folders…** or **Change folder…**.
 - A game that has never been launched on a device may have no save folder yet. Launch it once, then scan again.
 - If a game shows up in two prefixes (for example, a stale old copy), pick the right one. Each game can only be added once.
 - If one device has a save location the other doesn't, that location's files stay on the server and are carried forward on every upload. Nothing is lost.
@@ -113,28 +113,54 @@ Without Docker: `pip install -r requirements.txt && SAVESYNC_API_KEY=... uvicorn
 
 ## 2. Windows client
 
-Option A, with Python installed: run `python windows-client\savesync.py ...`.
+### Desktop app
 
-Option B, standalone exe: run `windows-client\build.bat`. This produces `dist\savesync.exe`.
+Build it once with `windows-client\build.bat`. You need [Python 3.10+ from python.org](https://www.python.org/downloads/windows/) on the build machine; it isn't needed on the PC that runs the app. This produces two files:
+
+- `dist\SaveSync.exe`: the desktop app. Copy it anywhere and pin it to Start.
+- `dist\savesync-cli.exe`: the command-line version.
+
+To run from source instead, double-click `windows-client\SaveSync.bat`.
+
+**First launch:** the app asks for your server URL, API key and a device name. **Test connection** checks all three.
+
+**Main window:**
+- **Game list:** each game's status (up to date, will upload, will download, or conflict), file count, latest cloud version, and last sync time. Double-click a game to sync it.
+- **Sync all:** the safe sync. If any game has a conflict, the app tells you and selects it.
+- **Scan for games…:** finds installed games and their save folders. Tick the ones to add.
+- **Add game…:** adds a game by hand. Pick a folder with **Browse…**, then **Check files** shows what would sync.
+
+**Detail pane for the selected game:**
+- **Sync**
+- **Keep this PC's saves / Use cloud saves:** these are the conflict choices.
+- **Version history…:** restore any cloud version, or open the local backups.
+- **Edit folders…:** change folders or file filters.
+- **Open save folder**
+- **Remove from list**
+
+The **Activity** log at the bottom shows what each sync did.
+
+Changing a game's folders resets its sync history on that device. The next sync then asks you before it overwrites anything, instead of uploading the new folder blindly.
+
+### Command line
 
 ```bat
-savesync init        :: writes %APPDATA%\SaveSync\config.json
-notepad %APPDATA%\SaveSync\config.json   :: set server_url, api_key, device_name
-savesync detect      :: find games and pick which to add
-savesync status      :: dry run: shows what would happen per game
-savesync sync        :: sync everything
+savesync-cli init        :: writes %APPDATA%\SaveSync\config.json (or use the app's Settings)
+savesync-cli detect      :: find games and pick which to add
+savesync-cli status      :: dry run: shows what would happen per game
+savesync-cli sync        :: sync everything
 ```
 
-Double-clicking `savesync.exe` with no arguments syncs every game and waits for Enter. You can pin a shortcut to it.
+The app and the CLI share the same config file, so you can use both. From source, use `python windows-client\savesync.py ...`. Double-clicking `savesync-cli.exe` with no arguments syncs every game and waits for Enter.
 
 | Command | Does |
 | --- | --- |
-| `savesync detect [--all] [-y]` | Scan for games and add the ones you pick (`-y` adds every new game that has saves) |
-| `savesync status` | Show local / cloud state and the planned action |
-| `savesync sync [game ...]` | Safe sync; stops on conflicts |
-| `savesync push <game>` | Force: this PC's saves become the newest cloud version |
-| `savesync pull <game> [-v N]` | Force: replace local saves with the cloud's (or version N, to roll back) |
-| `savesync versions <game>` | List versions on the server |
+| `savesync-cli detect [--all] [-y]` | Scan for games and add the ones you pick (`-y` adds every new game that has saves) |
+| `savesync-cli status` | Show local / cloud state and the planned action |
+| `savesync-cli sync [game ...]` | Safe sync; stops on conflicts |
+| `savesync-cli push <game>` | Force: this PC's saves become the newest cloud version |
+| `savesync-cli pull <game> [-v N]` | Force: replace local saves with the cloud's (or version N, to roll back) |
+| `savesync-cli versions <game>` | List versions on the server |
 
 See `windows-client/config.example.json`. Use **forward slashes** in paths (or `\\`). `%VAR%` and `~` are expanded.
 
@@ -149,9 +175,19 @@ cd decky-plugin
 
 Install it: in Decky, open **Settings → General → Developer mode** (turn it on). Then go to **Developer → Install Plugin from ZIP** and pick `SaveSync.zip`. You can also copy the `out/SaveSync` folder to `~/homebrew/plugins/SaveSync` and restart Decky.
 
-Configure it: on first load the plugin writes an example config to `~/homebrew/settings/SaveSync/config.json`. Edit it once, in Desktop Mode or over SSH, to set `server_url`, `api_key` and `device_name`. Then open the panel, press **Scan for games**, tick the games you want, and press **Add selected**.
+Everything is set up from the Quick Access panel. You never need Desktop Mode or a text editor.
+
+1. **Server settings…:** enter the server URL, API key and a device name (the on-screen keyboard opens). **Test connection** checks them.
+2. **Scan for games:** tick the games you want, then press **Add selected**.
+3. **Add game manually…:** for games the scan misses. Type a name, then **Choose save folder…** opens the Deck's folder browser. Use the same game name, or the same game ID and location name, that you used on the PC. The defaults (ID from the name, location "Saves") match the PC app's defaults.
+4. **Folders & versions…** on each game:
+   - **Change folder…** fixes a wrong detection.
+   - The list of cloud versions lets you restore one. Tap it twice to confirm.
+   - **Remove from this Deck** takes the game off this device's list.
 
 On each game's first sync, the Deck's saves will usually differ from the cloud's. The panel shows **Use cloud saves** and **Keep Deck saves** so you can choose.
+
+The settings are stored in `~/homebrew/settings/SaveSync/config.json` if you ever want to edit them by hand.
 
 ### Finding save folders by hand (for games detection misses)
 
@@ -197,6 +233,6 @@ The first sync on a device whose saves differ from the cloud is treated as a con
 
 ## Ideas for later
 
-* Auto-sync on game launch/exit. Decky can listen for app lifecycle events, and on Windows a launcher wrapper (`savesync sync game && game.exe && savesync sync game`) would do it.
+* Auto-sync on game launch/exit. Decky can listen for app lifecycle events, and on Windows a launcher wrapper (`savesync-cli sync game && game.exe && savesync-cli sync game`) would do it.
 * Small web UI on the server for browsing and restoring versions.
 * Optional HTTPS / per-device API keys.
