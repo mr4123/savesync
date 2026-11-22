@@ -8,7 +8,11 @@ Usage:
   savesync push GAME             force: this device's saves win
   savesync pull GAME [-v N]      force: cloud saves win (optionally an older version N)
   savesync versions GAME         list versions stored on the server
+  savesync list                  list configured games
   savesync detect [--all] [-y]   find installed games' save folders and add them
+
+Add --json before the command for machine-readable output (used by the
+Playnite extension), e.g.  savesync --json sync hollow-knight
   savesync init                  write an example config and print its path
 """
 from __future__ import annotations
@@ -37,8 +41,8 @@ def fmt_time(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
-def cmd_status(engine: core.SyncEngine, _args) -> int:
-    for game in engine.cfg.games:
+def cmd_status(engine: core.SyncEngine, args) -> int:
+    for game in ([engine.cfg.game(g) for g in args.games] if getattr(args, "games", None) else engine.cfg.games):
         try:
             s = engine.status(game)
         except core.SyncError as e:
@@ -76,6 +80,56 @@ def run_sync(engine: core.SyncEngine, games, mode: str, version=None) -> int:
             print(f"           Resolve with:  savesync push {game.id}   or   savesync pull {game.id}")
             failures += 1
     return 1 if failures else 0
+
+
+def _result_json(r: dict) -> dict:
+    out = {k: r.get(k) for k in ("id", "name", "action", "message", "version") if r.get(k) is not None}
+    if r.get("server"):
+        srv = r["server"]
+        out["server"] = {"version": srv["version"], "device": srv["device"], "created_at": srv["created_at"]}
+    return out
+
+
+def run_sync_json(engine: core.SyncEngine, games, mode: str, version=None) -> dict:
+    results = []
+    for game in games:
+        try:
+            results.append(_result_json(engine.sync(game, mode=mode, version=version)))
+        except core.ConflictError as e:
+            results.append({"id": game.id, "name": game.name, "action": "conflict", "message": str(e)})
+        except core.SyncError as e:
+            results.append({"id": game.id, "name": game.name, "action": "error", "message": str(e)})
+    return {"ok": all(r["action"] not in ("error",) for r in results), "results": results}
+
+
+def status_json(engine: core.SyncEngine, games) -> dict:
+    out = []
+    for g in games:
+        try:
+            s = engine.status(g)
+            srv = s.get("server")
+            out.append({"id": g.id, "name": g.name, "action": s["action"], "label": s["label"],
+                        "local_files": s["local_files"],
+                        "server": {"version": srv["version"], "device": srv["device"],
+                                   "created_at": srv["created_at"]} if srv else None,
+                        "last_sync": (s.get("last_sync") or {}).get("synced_at")})
+        except core.SyncError as e:
+            out.append({"id": g.id, "name": g.name, "action": "error", "label": str(e)})
+    return {"ok": True, "games": out}
+
+
+def list_json(engine: core.SyncEngine) -> dict:
+    return {"ok": True, "device": engine.cfg.device_name, "games": [
+        {"id": g.id, "name": g.name, "locations": [{"name": l.name, "path": str(l.path)} for l in g.locations]}
+        for g in engine.cfg.games]}
+
+
+def cmd_list(engine, args) -> int:
+    for g in engine.cfg.games:
+        print(f"{g.id:<32} {g.name}")
+        for l in g.locations:
+            print(f"{'':32}   {l.path}")
+    return 0
 
 
 def cmd_sync(engine, args) -> int:
@@ -179,9 +233,11 @@ def main(argv=None) -> int:
 
     p = argparse.ArgumentParser(prog="savesync", description="Sync non-Steam game saves with your SaveSync server.")
     p.add_argument("--config", type=Path, default=default_config_path(), help="config.json path")
+    p.add_argument("--json", action="store_true", help="print one JSON object instead of text")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
-    sub.add_parser("status")
+    s = sub.add_parser("status"); s.add_argument("games", nargs="*")
+    sub.add_parser("list")
     s = sub.add_parser("sync"); s.add_argument("games", nargs="*")
     s = sub.add_parser("push"); s.add_argument("game")
     s = sub.add_parser("pull"); s.add_argument("game"); s.add_argument("-v", "--version", type=int)
@@ -190,6 +246,8 @@ def main(argv=None) -> int:
     s.add_argument("--all", action="store_true", help="also show games installed through Steam")
     s.add_argument("-y", "--yes", action="store_true", help="add every new game that has saves, without asking")
     args = p.parse_args(argv)
+    if args.json:
+        return main_json(args)
 
     code = 0
     try:
@@ -204,7 +262,7 @@ def main(argv=None) -> int:
             if args.cmd == "detect":
                 code = cmd_detect(engine, args, args.config)
             else:
-                code = {"status": cmd_status, "sync": cmd_sync, "push": cmd_push,
+                code = {"status": cmd_status, "sync": cmd_sync, "push": cmd_push, "list": cmd_list,
                         "pull": cmd_pull, "versions": cmd_versions}[args.cmd](engine, args)
     except core.SyncError as e:
         print(f"Error: {e}")
@@ -215,6 +273,35 @@ def main(argv=None) -> int:
     if interactive:
         input("\nPress Enter to close...")
     return code
+
+
+def main_json(args) -> int:
+    """Machine-readable mode: exactly one JSON object on stdout, never prompts."""
+    import json
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+    try:
+        engine = core.SyncEngine(core.load_config(args.config))
+        if args.cmd == "list":
+            out = list_json(engine)
+        elif args.cmd == "status":
+            out = status_json(engine, [engine.cfg.game(g) for g in args.games] if args.games else engine.cfg.games)
+        elif args.cmd == "sync":
+            games = [engine.cfg.game(g) for g in args.games] if args.games else engine.cfg.games
+            out = run_sync_json(engine, games, "auto")
+        elif args.cmd in ("push", "pull"):
+            out = run_sync_json(engine, [engine.cfg.game(args.game)], args.cmd,
+                                version=getattr(args, "version", None))
+        elif args.cmd == "versions":
+            out = {"ok": True, "versions": engine.client.versions(engine.cfg.game(args.game).id)}
+        else:
+            out = {"ok": False, "error": f"'{args.cmd}' has no JSON mode"}
+    except core.SyncError as e:
+        out = {"ok": False, "error": str(e)}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0 if out.get("ok") else 1
 
 
 if __name__ == "__main__":

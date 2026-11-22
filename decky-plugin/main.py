@@ -43,6 +43,33 @@ def _nearest_existing(path: str) -> str:
     return str(p)
 
 
+def _norm(name: str) -> str:
+    return "".join(c for c in name.lower() if c.isalnum())
+
+
+DECK_DEFAULTS = {"on_close": "ask", "warn_on_launch": True}
+
+
+def _deck_settings(raw: dict) -> dict:
+    d = raw.get("deck") if isinstance(raw.get("deck"), dict) else {}
+    out = {**DECK_DEFAULTS, **{k: v for k, v in d.items() if k in ("on_close", "warn_on_launch")}}
+    out["app_links"] = {str(k): str(v) for k, v in (d.get("app_links") or {}).items()} \
+        if isinstance(d.get("app_links"), dict) else {}
+    out["ignored_apps"] = [str(x) for x in d.get("ignored_apps") or []] \
+        if isinstance(d.get("ignored_apps"), list) else []
+    return out
+
+
+def _update_deck_settings(fn) -> None:
+    path = core.Path(CONFIG_PATH)
+    with core.SyncLock(path.parent / "config.lock", timeout=10):
+        raw = core.read_raw_config(path)
+        d = _deck_settings(raw)
+        fn(d)
+        raw["deck"] = d
+        core.write_raw_config(path, raw)
+
+
 def _err(e: Exception) -> dict:
     return {"ok": False, "error": str(e), "config_path": CONFIG_PATH}
 
@@ -258,6 +285,102 @@ class Plugin:
             return engine.sync(engine.cfg.game(game_id), mode="pull", version=int(version))
         try:
             return {"ok": True, **(await asyncio.to_thread(work))}
+        except Exception as e:
+            return _err(e)
+
+    # ---- game start/stop hooks (called by the frontend's Steam lifetime listener) ----
+
+    async def get_hooks(self) -> dict:
+        try:
+            d = _deck_settings(core.read_raw_config(core.Path(CONFIG_PATH)))
+            return {"ok": True, "on_close": d["on_close"], "warn_on_launch": d["warn_on_launch"],
+                    "linked": len(d["app_links"]), "ignored": len(d["ignored_apps"])}
+        except Exception as e:
+            return _err(e)
+
+    async def save_hooks(self, on_close: str, warn_on_launch: bool) -> dict:
+        if on_close not in ("ask", "auto", "off"):
+            return _err(ValueError("bad on_close"))
+        try:
+            _update_deck_settings(lambda d: d.update(on_close=on_close, warn_on_launch=bool(warn_on_launch)))
+            return {"ok": True}
+        except Exception as e:
+            return _err(e)
+
+    async def forget_links(self) -> dict:
+        try:
+            _update_deck_settings(lambda d: d.update(app_links={}, ignored_apps=[]))
+            return {"ok": True}
+        except Exception as e:
+            return _err(e)
+
+    async def resolve_app(self, app_id: int, app_name: str) -> dict:
+        """Which SaveSync game (if any) a Steam app is. Links are remembered.
+
+        Order: remembered link -> a save folder inside compatdata/<app_id>/ ->
+        same name. Unmatched non-Steam shortcuts get a list of candidates so the
+        frontend can ask the user once."""
+        def work():
+            app = str(int(app_id))
+            raw = core.read_raw_config(core.Path(CONFIG_PATH))
+            d = _deck_settings(raw)
+            cfg = core.load_config(core.Path(CONFIG_PATH), home=decky.DECKY_USER_HOME)
+            games = {g.id: g for g in cfg.games}
+            base = {"ok": True, "app_id": app, "is_shortcut": int(app_id) >= 0x80000000,
+                    "on_close": d["on_close"], "warn_on_launch": d["warn_on_launch"]}
+            if app in d["ignored_apps"]:
+                return {**base, "game": None, "ignored": True}
+            linked = d["app_links"].get(app)
+            if linked in games:
+                return {**base, "game": {"id": linked, "name": games[linked].name}}
+            marker = f"/compatdata/{app}/"
+            match = next((g for g in cfg.games if any(marker in str(l.path) + "/" for l in g.locations)), None)
+            if match is None and app_name:
+                want_norm, want_id = _norm(app_name), core.game_id_for(app_name)
+                match = next((g for g in cfg.games if _norm(g.name) == want_norm or g.id == want_id), None)
+            if match is not None:
+                _update_deck_settings(lambda dd: dd["app_links"].__setitem__(app, match.id))
+                return {**base, "game": {"id": match.id, "name": match.name}}
+            return {**base, "game": None,
+                    "candidates": sorted(({"id": g.id, "name": g.name} for g in cfg.games),
+                                         key=lambda x: x["name"].lower())}
+        try:
+            return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    async def link_app(self, app_id: int, game_id: str) -> dict:
+        """Remember which SaveSync game an app is; empty game_id = never ask about this app."""
+        def work():
+            app = str(int(app_id))
+            def upd(d):
+                if game_id:
+                    if not core.GAME_ID_RE.match(game_id):
+                        raise core.SyncError("bad game id")
+                    d["app_links"][app] = game_id
+                    if app in d["ignored_apps"]:
+                        d["ignored_apps"].remove(app)
+                else:
+                    d["app_links"].pop(app, None)
+                    if app not in d["ignored_apps"]:
+                        d["ignored_apps"].append(app)
+            _update_deck_settings(upd)
+            return {"ok": True}
+        try:
+            return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    async def game_status(self, game_id: str) -> dict:
+        def work():
+            engine = _engine()
+            s = engine.status(engine.cfg.game(game_id))
+            srv = s.get("server")
+            return {"ok": True, "action": s["action"], "label": s["label"],
+                    "server": {"version": srv["version"], "device": srv["device"],
+                               "created_at": srv["created_at"]} if srv else None}
+        try:
+            return await asyncio.to_thread(work)
         except Exception as e:
             return _err(e)
 

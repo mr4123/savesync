@@ -12,7 +12,7 @@ If you only need to look something up, the [README](../README.md) is the referen
 4. [Set up the Windows PC](#4-set-up-the-windows-pc)
 5. [Set up the Steam Deck](#5-set-up-the-steam-deck)
 6. [Your first sync](#6-your-first-sync)
-7. [Everyday use](#7-everyday-use)
+7. [Everyday use](#7-everyday-use) (including the Playnite and Deck prompts)
 8. [Optional: HTTPS](#8-optional-https)
 9. [Troubleshooting](#9-troubleshooting)
 10. [Updating, backups and uninstalling](#10-updating-backups-and-uninstalling)
@@ -26,7 +26,7 @@ If you only need to look something up, the [README](../README.md) is the referen
 | Machine | Needs |
 | --- | --- |
 | **Home lab server** | Linux with [Docker Engine](https://docs.docker.com/engine/install/) and the Compose plugin (`docker compose version` should work), or Python 3.10+ if you'd rather not use Docker. It must be reachable from your PC and Deck, and needs internet access to download the game database. |
-| **Windows PC** | Windows 10 or 11. [Python 3.10+ from python.org](https://www.python.org/downloads/windows/) is needed *once*, to build the app. |
+| **Windows PC** | Windows 10 or 11. [Python 3.10+ from python.org](https://www.python.org/downloads/windows/) is needed *once*, to build the app. For the optional Playnite extension, also the [.NET SDK 6+](https://dotnet.microsoft.com/download). |
 | **Steam Deck** | [Decky Loader](https://decky.xyz) installed (covered in step 5). |
 | **A machine to build the Deck plugin** | Anything with Node.js 18+, `npm` and `zip`: your home lab server, a Mac, or Linux. On Windows, use WSL. You only need this once per update. |
 
@@ -217,29 +217,28 @@ The `.env` file must be readable by systemd (it is, since systemd reads it as ro
 1. Download Python 3.10 or newer from [python.org](https://www.python.org/downloads/windows/). Use the python.org installer, not the Microsoft Store one, so the build includes Tk.
 2. In the installer, tick **"Add python.exe to PATH"**, then click **Install Now**.
 
-### 4.2 Build the app
+### 4.2 Build and install the app
 
 1. Open the `windows-client` folder in File Explorer.
-2. Double-click **`build.bat`**. A console window opens, installs PyInstaller, and builds for a minute or two.
-3. When it says `Built dist\SaveSync.exe`, open `windows-client\dist\`. You'll find:
-   - **`SaveSync.exe`**: the desktop app.
-   - **`savesync-cli.exe`**: the command-line version (optional).
-4. Move `SaveSync.exe` somewhere permanent, e.g. `C:\Program Files\SaveSync\` or `%LOCALAPPDATA%\SaveSync\`.
-5. Right-click it and choose **Pin to Start** or **Send to → Desktop (create shortcut)**.
+2. Double-click **`build.bat`**. A console window opens, installs the build tools, and builds for a minute or two. It finishes with `Built dist\SaveSync.exe (tray app) and dist\savesync-cli.exe`.
+3. Double-click **`install.bat`**. It copies both files to `%LOCALAPPDATA%\Programs\SaveSync`, adds **SaveSync** to the Start menu, and starts it. No admin rights are needed.
 
-The `.exe` is self-contained, so you can uninstall Python afterwards if you like. You'll need Python again only to rebuild after an update.
+The `.exe` files are self-contained, so you can uninstall Python afterwards if you like. You'll need Python again only to rebuild after an update.
 
 **Windows SmartScreen** may say "Windows protected your PC" the first time, because the app you built isn't code-signed. Click **More info → Run anyway**. That's expected for an app you built yourself.
 
 ### 4.3 Connect it to the server
 
-1. Launch **SaveSync**. The settings window opens automatically on first run.
+1. SaveSync starts with its window open and a **sync icon in the system tray** (bottom-right, near the clock; you may need the **^** arrow to see it). On first run, the settings window opens automatically.
 2. Fill in:
    - **Server URL:** `http://192.168.1.50:8420` (your address and port)
    - **API key:** paste the key from step 3.3
    - **Device name:** something like `gaming-pc`. This name appears in version history.
 3. Click **Test connection**. It should say *Connected to SaveSync 0.3.0*.
 4. Click **Save**.
+5. Right-click the tray icon and tick **Start with Windows**, so SaveSync starts quietly in the tray every time you log in.
+
+From now on, closing the window just hides it to the tray. Left-click the tray icon to open it again, or use **Quit SaveSync** in the tray menu to exit.
 
 ### 4.4 Add your games
 
@@ -257,6 +256,22 @@ The `.exe` is self-contained, so you can uninstall Python afterwards if you like
 **Is a game detected with the wrong folder?** Select it, click **Edit folders…**, then **Edit…** on the location, and **Browse…** to the right one.
 
 Don't sync yet; step 6 does the first sync in the right order.
+
+### 4.5 Optional: the Playnite extension
+
+Skip this if you don't use [Playnite](https://playnite.link). With it, Playnite asks *"Upload your saves to SaveSync now?"* whenever you close a game. Before you start a game, it also offers to download newer saves from the Deck first.
+
+1. Install the **.NET SDK** (8 is fine). In a terminal:
+   ```bat
+   winget install Microsoft.DotNet.SDK.8
+   ```
+   Or download it from [dotnet.microsoft.com](https://dotnet.microsoft.com/download).
+2. Open the `playnite-extension` folder and double-click **`build.bat`**. It builds **`SaveSync.pext`** in the same folder.
+3. Double-click **`SaveSync.pext`** (or drag it onto Playnite's window). Confirm the install, then restart Playnite.
+4. In Playnite: **Add-ons → Extension settings → Generic → SaveSync**. Click **Test**. It should say *Working. N game(s) set up in SaveSync.*
+   - If it can't find `savesync-cli.exe`, click **Browse…** and pick it in `%LOCALAPPDATA%\Programs\SaveSync`.
+
+**Games are matched by name automatically**, so "Hollow Knight" in Playnite finds the `hollow-knight` SaveSync game. If a game you close isn't recognised, Playnite asks once which SaveSync game it is. You can also right-click any game → **SaveSync** → **Link to a SaveSync game…**.
 
 ---
 
@@ -311,6 +326,16 @@ Use any of these:
 
 **Is a game in the wrong folder?** Press **Folders & versions…** under it, then **Change folder…**.
 
+### 5.7 Prompts when you finish playing
+
+These are on by default and work in Gaming Mode without opening the panel:
+- **When you close a game**, a dialog asks **Sync now / Not now / Never for this game**.
+- **When you start a game** whose cloud saves are newer, you get a notification telling you to quit and sync first. Steam doesn't let plugins pause a launch, so this is a warning only.
+
+To change them, open the panel and find **When you play**: *When a game closes* can be **Ask to sync**, **Sync automatically** or **Do nothing**, and **Warn on launch** can be turned off.
+
+**Matching games:** SaveSync recognises a game by its Proton prefix (`compatdata/<id>`) or by name. If you close a non-Steam game it doesn't recognise, it asks once which SaveSync game it is. Real Steam games are never asked about.
+
 ---
 
 ## 6. Your first sync
@@ -351,11 +376,18 @@ After that first round, syncing is automatic: each device just uploads or downlo
 
 **Switching from PC to Deck:**
 1. Quit the game on the PC. Many games only write their save when you quit.
-2. In SaveSync on the PC, click **Sync all**.
-3. On the Deck: **`…` → Decky → SaveSync → Sync all games**.
-4. Play.
+2. Sync on the PC:
+   - **With Playnite:** answer **Sync now** when it asks.
+   - **Without Playnite:** right-click the tray icon → **Sync all now**.
+3. Start the game on the Deck. If the cloud has newer saves you'll get a notification. In that case quit, then **`…` → Decky → SaveSync → Sync all games**, and start it again.
 
-**Switching back** is the same in reverse.
+   To skip that round trip: sync the Deck first whenever the PC's tray icon has notified you about new saves.
+4. Play. When you quit on the Deck, answer **Sync now**.
+
+**Switching back to the PC:**
+1. Quit on the Deck and answer **Sync now**.
+2. On the PC, the tray icon turns blue and notifies you within 15 minutes. Right-click → **Check for changes now** to see it straight away.
+3. **With Playnite:** just start the game. It offers to download the Deck's saves first. **Without Playnite:** tray → **Sync all now**, then play.
 
 **Habits that avoid conflicts:**
 - Always sync **after** playing and **before** playing on the other device.
@@ -487,7 +519,8 @@ The message reads *"Cannot reach server at …"*. Check these in order:
 
 1. Get the new code: `git pull`, or copy the folders again.
 2. **Server:** `cd server && docker compose up -d --build`.
-3. **Windows:** run `build.bat` again and replace your `SaveSync.exe`. Settings live in `%APPDATA%\SaveSync` and are kept.
+3. **Windows:** quit SaveSync from the tray, run `build.bat` and then `install.bat` again. Settings live in `%APPDATA%\SaveSync` and are kept.
+   - **Playnite:** run `playnite-extension\build.bat` and open the new `SaveSync.pext`. Links and settings are kept.
 4. **Deck:** rebuild `SaveSync.zip` and install it again from ZIP. Settings live in `~/homebrew/settings/SaveSync` and are kept.
 
 ### What to back up
@@ -509,7 +542,10 @@ Do this if a device is lost or you think the key leaked.
 ### Uninstalling
 
 - **Server:** `docker compose down`, then delete the folder. Keep `data/` if you want your saves.
-- **Windows:** delete `SaveSync.exe` and `%APPDATA%\SaveSync`.
+- **Windows:**
+  1. Untick **Start with Windows** and quit from the tray.
+  2. Delete `%LOCALAPPDATA%\Programs\SaveSync`, the Start menu shortcut, and `%APPDATA%\SaveSync`.
+  3. In Playnite, uninstall the extension under **Add-ons → Installed → Generic**.
 - **Deck:** Decky → settings → **Plugins** → SaveSync → **Uninstall**. Then delete `~/homebrew/settings/SaveSync` if you don't want to keep its settings and backups.
 
 Your game saves themselves are never deleted by uninstalling.

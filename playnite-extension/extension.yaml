@@ -1,0 +1,10 @@
+Id: SaveSync_8f0c2b1e
+Name: SaveSync
+Author: Max Rice
+Version: 0.4.0
+Module: SaveSyncPlaynite.dll
+Type: GenericPlugin
+Icon: icon.png
+Links:
+  - Name: GitHub
+    Url: https://github.com/MaxRice01-2/savesync

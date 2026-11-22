@@ -1,21 +1,24 @@
 # SaveSync
 
-Self-hosted, Steam-Cloud-style save syncing for non-Steam games between a Windows PC and a Steam Deck. Syncs are manual: you run them yourself. Quit on one device, press **Sync**, then press **Sync** on the other.
+Self-hosted, Steam-Cloud-style save syncing for non-Steam games between a Windows PC and a Steam Deck. When you finish playing, SaveSync asks whether to sync your saves (from Playnite on Windows, or from Steam on the Deck). You can also sync any time from the Windows tray icon or the Deck's Quick Access panel.
 
 > **Setting it up for the first time?** Follow the step-by-step **[setup guide](docs/SETUP.md)**. It covers the server, the Windows app, the Deck plugin, your first sync and troubleshooting. This README is the reference.
 
 ```
- Windows PC                     Home lab                      Steam Deck
- SaveSync.exe  ── HTTP ──▶  SaveSync server  ◀── HTTP ──  Decky plugin (QAM panel)
- (desktop app + CLI)        (Docker, FastAPI)               (same Python sync core)
+ Windows PC                          Home lab                       Steam Deck
+ SaveSync.exe (tray) ─┐
+ Playnite extension ──┴─ HTTP ──▶  SaveSync server  ◀── HTTP ──  Decky plugin
+   (via savesync-cli.exe)           (Docker, FastAPI)               (QAM panel + game
+                                                                     start/stop prompts)
 ```
 
 | Folder | What it is |
 | --- | --- |
 | `server/` | FastAPI server. Stores versioned zip archives per game in SQLite + files. |
 | `shared/savesync_core.py` | Sync logic used by both clients (stdlib only). |
-| `windows-client/` | Desktop app (`SaveSync.exe`) and command-line client (`savesync-cli.exe`). |
-| `decky-plugin/` | Decky Loader plugin: Quick Access panel with per-game status and sync buttons. |
+| `windows-client/` | Tray app with a full window (`SaveSync.exe`) and command-line client (`savesync-cli.exe`). |
+| `playnite-extension/` | Playnite extension: prompts to sync when a game closes, and offers newer cloud saves before a game starts. |
+| `decky-plugin/` | Decky Loader plugin: Quick Access panel, plus prompts when a game closes and warnings when one starts. |
 
 ## How syncing decides what to do
 
@@ -140,14 +143,31 @@ Without Docker: `pip install -r requirements.txt && SAVESYNC_API_KEY=... python 
 
 ## 2. Windows client
 
-### Desktop app
+### Tray app
 
-Build it once with `windows-client\build.bat`. You need [Python 3.10+ from python.org](https://www.python.org/downloads/windows/) on the build machine; it isn't needed on the PC that runs the app. This produces two files:
+Build it once with `windows-client\build.bat`. You need [Python 3.10+ from python.org](https://www.python.org/downloads/windows/) on the build machine; it isn't needed on the PC that runs the app. Then run `windows-client\install.bat`. It installs both executables for your user into `%LOCALAPPDATA%\Programs\SaveSync` and adds a Start menu shortcut. No admin rights are needed.
 
-- `dist\SaveSync.exe`: the desktop app. Copy it anywhere and pin it to Start.
-- `dist\savesync-cli.exe`: the command-line version.
+- `SaveSync.exe`: lives in the system tray, with a full window when you want it.
+- `savesync-cli.exe`: the command-line version. The Playnite extension uses it.
 
-To run from source instead, double-click `windows-client\SaveSync.bat`.
+To run from source instead, double-click `windows-client\SaveSync.bat` (needs `pip install pystray Pillow`).
+
+**The tray icon:**
+
+| Colour | Meaning |
+| --- | --- |
+| Green | All games are up to date |
+| Blue | Something to upload or download, or a sync in progress |
+| Orange with "!" | A conflict needs your decision |
+| Red with "!" | The server couldn't be reached, or another error |
+
+- **Background checks:** every 15 minutes it checks the cloud. When another device has uploaded newer saves, a Windows notification tells you, once per new version.
+- **Left-click** the icon to open the window. **Right-click** for the menu: **Sync all now**, **Check for changes now**, **Notify me about newer cloud saves**, **Start with Windows**, and **Quit SaveSync**.
+- **Closing the window** hides it to the tray. Quit from the tray menu.
+- **Only one copy runs.** Starting SaveSync again brings the existing window forward.
+- **Settings** live under `"tray"` in `config.json`: `"check_minutes"` (default 15) and `"notify"` (default true).
+
+### The window
 
 **First launch:** the app asks for your server URL, API key and a device name. **Test connection** checks all three.
 
@@ -171,6 +191,8 @@ Changing a game's folders resets its sync history on that device. The next sync 
 
 ### Command line
 
+`--json` (placed before the command) prints a single JSON object instead of text. `status` and `sync` accept game IDs, and `list` shows configured games without contacting the server. These are what the Playnite extension uses.
+
 ```bat
 savesync-cli init        :: writes %APPDATA%\SaveSync\config.json (or use the app's Settings)
 savesync-cli detect      :: find games and pick which to add
@@ -190,6 +212,31 @@ The app and the CLI share the same config file, so you can use both. From source
 | `savesync-cli versions <game>` | List versions on the server |
 
 See `windows-client/config.example.json`. Use **forward slashes** in paths (or `\\`). `%VAR%` and `~` are expanded.
+
+## 2b. Playnite extension (optional)
+
+If you launch games from [Playnite](https://playnite.link):
+- **When a game closes**, the extension asks whether to sync its saves. Conflicts always ask which copy to keep.
+- **Before a game starts**, it offers to download newer saves from the cloud first. If the server can't be reached, the game just starts.
+
+It does all its work through `savesync-cli.exe`, so it shares the tray app's settings, server and sync lock.
+
+**Build and install:** you need the [.NET SDK 6 or newer](https://dotnet.microsoft.com/download) (`winget install Microsoft.DotNet.SDK.8`).
+1. Run `playnite-extension\build.bat`.
+2. Double-click the resulting `SaveSync.pext` (or drag it onto Playnite) and restart Playnite when asked.
+
+**How Playnite games are matched to SaveSync games:**
+- **By name, automatically**, e.g. "Hollow Knight" ↔ `hollow-knight`. Matches are remembered.
+- **Asked once**, when a game that doesn't match closes: link it, or choose "Don't sync this game". Games from Playnite's Steam library are never asked about.
+- **By hand**: right-click any game → **SaveSync** → **Link to a SaveSync game…**, **Sync saves now**, or **Unlink**.
+
+**Settings** (Add-ons → Extension settings → Generic → SaveSync):
+- the location of `savesync-cli.exe` (by default it looks in `%LOCALAPPDATA%\Programs\SaveSync`)
+- what to do when a game closes: ask, sync automatically, or do nothing
+- whether to check before launching
+- clearing the remembered links
+
+Playnite's **Extensions** menu also gets **SaveSync → Sync all games now**.
 
 ## 3. Steam Deck (Decky plugin)
 
@@ -213,6 +260,18 @@ Everything is set up from the Quick Access panel. You never need Desktop Mode or
    - **Remove from this Deck** takes the game off this device's list.
 
 On each game's first sync, the Deck's saves will usually differ from the cloud's. The panel shows **Use cloud saves** and **Keep Deck saves** so you can choose.
+
+**When you play** (works in Gaming Mode without opening the panel):
+- **When a game closes**, a dialog asks **Sync now / Not now / Never for this game**. You can switch this to automatic, or off, under **When you play** in the panel.
+- **When a game starts**, if the cloud already has newer saves, a notification tells you to quit and sync first. Steam doesn't let plugins pause a launch, so it can only warn you.
+
+**How Steam apps are matched to SaveSync games:**
+1. A remembered link.
+2. A save folder inside that shortcut's own `compatdata/<appid>` prefix.
+3. The same name.
+4. Failing that, a non-Steam shortcut gets asked about once: pick its SaveSync game, or choose "Don't sync this game". Real Steam games are never asked about, since they have Steam Cloud.
+
+**Forget game links** in the panel resets these choices.
 
 The settings are stored in `~/homebrew/settings/SaveSync/config.json` if you ever want to edit them by hand.
 
@@ -284,6 +343,6 @@ Optional client config keys: `"ca_cert": "path/to/cert.pem"`, `"allow_insecure_h
 
 ## Ideas for later
 
-* Auto-sync on game launch/exit. Decky can listen for app lifecycle events, and on Windows a launcher wrapper (`savesync-cli sync game && game.exe && savesync-cli sync game`) would do it.
+* Game-close prompts for Windows games launched outside Playnite (e.g. by watching save folders for changes).
 * Small web UI on the server for browsing and restoring versions.
 * Per-device API keys (so one device can be revoked without re-keying the others).

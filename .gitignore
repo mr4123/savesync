@@ -7,3 +7,4 @@ windows-client/dist/
 windows-client/*.spec
 .DS_Store
 node_modules/
+windows-client/savesync.ico

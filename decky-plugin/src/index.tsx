@@ -7,11 +7,13 @@ import {
   showModal,
   staticClasses,
   ToggleField,
+  DropdownItem,
 } from "@decky/ui";
 import { callable, definePlugin, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaCloudUploadAlt } from "react-icons/fa";
 import { AddGameSection, drafts, ManageGame, SettingsModal } from "./manage";
+import { startLifecycleHooks } from "./hooks";
 
 type Action = "nothing" | "in_sync" | "upload" | "download" | "conflict" | "error";
 
@@ -78,6 +80,69 @@ const detectGames = callable<[], DetectResponse>("detect_games");
 const addGames = callable<[keys: string[]], { ok: boolean; error?: string; added?: string[] }>("add_games");
 
 const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleString();
+
+interface HooksResponse {
+  ok: boolean;
+  error?: string;
+  on_close?: "ask" | "auto" | "off";
+  warn_on_launch?: boolean;
+  linked?: number;
+  ignored?: number;
+}
+const getHooks = callable<[], HooksResponse>("get_hooks");
+const saveHooks = callable<[onClose: string, warn: boolean], { ok: boolean; error?: string }>("save_hooks");
+const forgetLinks = callable<[], { ok: boolean }>("forget_links");
+
+function PromptsSection() {
+  const [h, setH] = useState<HooksResponse | null>(null);
+  const load = async () => setH(await getHooks());
+  useEffect(() => {
+    load();
+  }, []);
+  if (!h?.ok) return null;
+  const update = async (onClose: string, warn: boolean) => {
+    await saveHooks(onClose, warn);
+    await load();
+  };
+  return (
+    <PanelSection title="When you play">
+      <PanelSectionRow>
+        <DropdownItem
+          label="When a game closes"
+          rgOptions={[
+            { data: "ask", label: "Ask to sync" },
+            { data: "auto", label: "Sync automatically" },
+            { data: "off", label: "Do nothing" },
+          ]}
+          selectedOption={h.on_close}
+          onChange={(o) => update(o.data, !!h.warn_on_launch)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ToggleField
+          label="Warn on launch"
+          description="If the cloud already has newer saves when a game starts"
+          checked={!!h.warn_on_launch}
+          onChange={(v: boolean) => update(h.on_close ?? "ask", v)}
+        />
+      </PanelSectionRow>
+      {((h.linked ?? 0) > 0 || (h.ignored ?? 0) > 0) && (
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description={`${h.linked} linked game(s), ${h.ignored} set to never ask`}
+            onClick={async () => {
+              await forgetLinks();
+              await load();
+            }}
+          >
+            Forget game links
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+    </PanelSection>
+  );
+}
 
 function ScanSection({ onAdded, disabled }: { onAdded: () => Promise<void>; disabled: boolean }) {
   const [scan, setScan] = useState<DetectResponse | null>(null);
@@ -356,6 +421,7 @@ function Content() {
       )}
       <ScanSection onAdded={refresh} disabled={busy !== null} />
       <AddGameSection onAdded={refresh} disabled={busy !== null} />
+      <PromptsSection />
       <PanelSection title="Settings">
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={openSettings} description={status?.server}>
@@ -367,10 +433,16 @@ function Content() {
   );
 }
 
-export default definePlugin(() => ({
-  name: "SaveSync",
-  titleView: <div className={staticClasses.Title}>SaveSync</div>,
-  content: <Content />,
-  icon: <FaCloudUploadAlt />,
-  onDismount() {},
-}));
+export default definePlugin(() => {
+  // Watch for games starting/stopping for as long as the plugin is loaded.
+  const stopHooks = startLifecycleHooks();
+  return {
+    name: "SaveSync",
+    titleView: <div className={staticClasses.Title}>SaveSync</div>,
+    content: <Content />,
+    icon: <FaCloudUploadAlt />,
+    onDismount() {
+      stopHooks();
+    },
+  };
+});

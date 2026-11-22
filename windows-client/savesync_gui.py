@@ -655,6 +655,8 @@ class App(tk.Tk):
         self.config_path = Path(config_path)
         self.engine: Optional[core.SyncEngine] = None
         self.statuses: dict[str, dict] = {}
+        # Called with self.statuses whenever a game's status changes (used by the tray icon).
+        self.status_listeners: list[Callable[[dict], None]] = []
         self.title(APP_NAME)
         self.geometry("1080x660")
         self.minsize(820, 480)
@@ -809,6 +811,7 @@ class App(tk.Tk):
             missing = not self.config_path.exists() or "missing" in str(e)
             if missing:
                 self.server_label.configure(text="Not connected")
+                self.show()          # may be hidden in the tray; settings need a visible parent
                 SettingsDialog(self, first_run=True)
             else:
                 self.log(str(e), "bad")
@@ -864,6 +867,7 @@ class App(tk.Tk):
                     self.statuses[gid] = s
                     self._render_row(gid)
                     self.show_detail()
+                    self._notify_status()
             self.worker.submit(work, done)
 
     def show_detail(self) -> None:
@@ -926,8 +930,23 @@ class App(tk.Tk):
             self.b_pull.pack(fill="x", pady=(PAD / 2, 0))
 
     # ---- actions -------------------------------------------------------
+    def _notify_status(self) -> None:
+        for fn in list(self.status_listeners):
+            try:
+                fn(self.statuses)
+            except Exception as e:   # a listener must never break the window
+                self.log(f"Status listener failed: {e}", "bad")
+
+    def show(self) -> None:
+        """Bring the window to the front (also used by the tray icon)."""
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        self.attributes("-topmost", True)
+        self.after(200, lambda: self.attributes("-topmost", False))
+
     def run_sync(self, games: list[core.GameConfig], mode: str = "auto", version: Optional[int] = None,
-                 summary: bool = False) -> None:
+                 summary: bool = False, on_done: Optional[Callable[[list], None]] = None) -> None:
         engine = self.engine
         if not engine:
             return
@@ -950,6 +969,8 @@ class App(tk.Tk):
                     self.refresh()
                     if summary:
                         self._summarize(results)
+                    if on_done:
+                        on_done(results)
             self.worker.submit(work, done)
 
     def _summarize(self, results: list[dict]) -> None:

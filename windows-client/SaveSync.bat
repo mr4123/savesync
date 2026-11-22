@@ -1,3 +1,3 @@
 @echo off
-REM Run the desktop app from source (needs Python from python.org).
-start "" pythonw "%~dp0savesync_gui.py"
+REM Run the tray app from source (needs Python from python.org plus: pip install pystray Pillow).
+start "" pythonw "%~dp0savesync_tray.py"

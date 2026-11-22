@@ -841,6 +841,55 @@ ACTION_LABELS = {
 }
 
 
+class SyncLock:
+    """Exclusive lock on a file, shared by every SaveSync process for one config."""
+
+    def __init__(self, path: Path, timeout: float = 120):
+        self.path = Path(path)
+        self.timeout = timeout
+        self._f = None
+
+    def _try_lock(self) -> bool:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._f.seek(0)
+                msvcrt.locking(self._f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __enter__(self) -> "SyncLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._f = open(self.path, "a+b")
+        deadline = time.monotonic() + self.timeout
+        while not self._try_lock():
+            if time.monotonic() > deadline:
+                self._f.close()
+                self._f = None
+                raise SyncError("Another SaveSync sync is still running; try again in a moment")
+            time.sleep(0.2)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._f is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._f.seek(0)
+                msvcrt.locking(self._f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._f.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._f.close()
+            self._f = None
+
+
 class SyncEngine:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -883,7 +932,14 @@ class SyncEngine:
         }
 
     def sync(self, game: GameConfig, mode: str = "auto", version: Optional[int] = None) -> dict:
-        """mode: 'auto' (safe), 'push' (force local -> cloud), 'pull' (force cloud -> local)."""
+        """mode: 'auto' (safe), 'push' (force local -> cloud), 'pull' (force cloud -> local).
+
+        Holds a cross-process lock, so the tray app, the main window and the CLI
+        (used by the Playnite extension) never sync at the same time."""
+        with SyncLock(self.cfg.data_dir / "sync.lock"):
+            return self._sync(game, mode, version)
+
+    def _sync(self, game: GameConfig, mode: str, version: Optional[int]) -> dict:
         files = collect_files(game)
         local_hash = hash_files(files)
         server = self.client.latest(game.id)
