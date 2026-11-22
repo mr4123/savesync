@@ -54,6 +54,8 @@ def summarize(statuses: dict, game_ids: list[str]) -> tuple[str, str]:
     known = [statuses[g] for g in game_ids if g in statuses]
     if len(known) < len(game_ids):
         return "busy", "Checking…"
+    if all(s.get("offline") for s in known):
+        return "idle", "Offline: WireGuard connects when you sync"
     counts: dict[str, int] = {}
     for s in known:
         counts[s.get("action", "error")] = counts.get(s.get("action", "error"), 0) + 1
@@ -305,7 +307,7 @@ class TrayApp:
         self._schedule_check()
 
     def check_now(self) -> None:
-        self.app.reload()   # re-reads config too (picks up games added by the CLI)
+        self.app.reload(use_vpn=True)   # re-reads config too; user-initiated, so WireGuard may connect
 
     # ---- actions -----------------------------------------------------------
     def sync_all(self) -> None:

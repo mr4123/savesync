@@ -4,6 +4,7 @@ Runs as the deck user (plugin.json has no "root" flag); keep it that way, the
 plugin never needs elevated rights.
 """
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -75,16 +76,25 @@ def _err(e: Exception) -> dict:
 
 
 class Plugin:
-    async def get_status(self) -> dict:
+    async def get_status(self, use_vpn: bool = False) -> dict:
+        """use_vpn=True for the Refresh button: connects WireGuard first if configured and needed.
+        The automatic check when the panel opens never does."""
         def work():
             engine = _engine()
+            if not use_vpn:
+                engine.client.timeout = min(engine.client.timeout, 5)   # automatic check: be quick off-network
             games = []
-            for g in engine.cfg.games:
-                try:
-                    games.append(engine.status(g))
-                except core.SyncError as e:
-                    games.append({"id": g.id, "name": g.name, "path": str(g.path),
-                                  "action": "error", "label": str(e)})
+            with (engine.vpn(log=decky.logger.info) if use_vpn else contextlib.nullcontext()):
+                for g in engine.cfg.games:
+                    try:
+                        games.append(engine.status(g))
+                    except core.SyncError as e:
+                        if engine.cfg.vpn.enabled and "Cannot reach server" in str(e):
+                            games.append({"id": g.id, "name": g.name, "path": str(g.path), "action": "offline",
+                                          "label": "Offline: VPN connects when you sync"})
+                        else:
+                            games.append({"id": g.id, "name": g.name, "path": str(g.path),
+                                          "action": "error", "label": str(e)})
             return {"ok": True, "device": engine.cfg.device_name,
                     "server": engine.cfg.server_url, "config_path": CONFIG_PATH, "games": games}
         try:
@@ -101,7 +111,8 @@ class Plugin:
 
         def work():
             engine = _engine()
-            return engine.sync(engine.cfg.game(game_id), mode=mode)
+            with engine.vpn(log=decky.logger.info):
+                return engine.sync(engine.cfg.game(game_id), mode=mode)
         try:
             result = await asyncio.to_thread(work)
             decky.logger.info(f"sync {game_id} ({mode}): {result.get('message')}")
@@ -118,13 +129,15 @@ class Plugin:
         def work():
             engine = _engine()
             results = []
-            for g in engine.cfg.games:
-                try:
-                    results.append({"ok": True, **engine.sync(g)})
-                except core.ConflictError as e:
-                    results.append({"ok": True, "id": g.id, "name": g.name, "action": "conflict", "message": str(e)})
-                except core.SyncError as e:
-                    results.append({"ok": False, "id": g.id, "name": g.name, "error": str(e)})
+            with engine.vpn(log=decky.logger.info):
+                for g in engine.cfg.games:
+                    try:
+                        results.append({"ok": True, **engine.sync(g)})
+                    except core.ConflictError as e:
+                        results.append({"ok": True, "id": g.id, "name": g.name, "action": "conflict",
+                                        "message": str(e)})
+                    except core.SyncError as e:
+                        results.append({"ok": False, "id": g.id, "name": g.name, "error": str(e)})
             return {"ok": True, "results": results}
         try:
             return await asyncio.to_thread(work)
@@ -138,7 +151,8 @@ class Plugin:
         """Scan Proton/Wine prefixes and native paths for games with known save locations."""
         def work():
             engine = _engine()
-            manifest = detect.fetch_manifest(engine.cfg, engine.client, log=decky.logger.info)
+            with engine.vpn(log=decky.logger.info):
+                manifest = detect.fetch_manifest(engine.cfg, engine.client, log=decky.logger.info)
             contexts, steam_ids = detect.default_contexts(home=decky.DECKY_USER_HOME,
                                                          detect_cfg=engine.cfg.detect)
             found = detect.detect(manifest, contexts, steam_ids, [g.id for g in engine.cfg.games])
@@ -274,7 +288,11 @@ class Plugin:
 
     async def list_versions(self, game_id: str) -> dict:
         try:
-            versions = await asyncio.to_thread(lambda: _engine().client.versions(game_id))
+            def work():
+                engine = _engine()
+                with engine.vpn(log=decky.logger.info):
+                    return engine.client.versions(game_id)
+            versions = await asyncio.to_thread(work)
             return {"ok": True, "versions": versions}
         except Exception as e:
             return _err(e)
@@ -282,7 +300,8 @@ class Plugin:
     async def restore_version(self, game_id: str, version: int) -> dict:
         def work():
             engine = _engine()
-            return engine.sync(engine.cfg.game(game_id), mode="pull", version=int(version))
+            with engine.vpn(log=decky.logger.info):
+                return engine.sync(engine.cfg.game(game_id), mode="pull", version=int(version))
         try:
             return {"ok": True, **(await asyncio.to_thread(work))}
         except Exception as e:
@@ -374,6 +393,7 @@ class Plugin:
     async def game_status(self, game_id: str) -> dict:
         def work():
             engine = _engine()
+            engine.client.timeout = 5        # quick: this runs as a game starts, off-network shouldn't linger
             s = engine.status(engine.cfg.game(game_id))
             srv = s.get("server")
             return {"ok": True, "action": s["action"], "label": s["label"],
@@ -381,6 +401,48 @@ class Plugin:
                                "created_at": srv["created_at"]} if srv else None}
         try:
             return await asyncio.to_thread(work)
+        except Exception as e:
+            return _err(e)
+
+    # ---- WireGuard ----
+
+    async def get_vpn(self) -> dict:
+        try:
+            raw = core.read_raw_config(core.Path(CONFIG_PATH))
+            v = raw.get("vpn") if isinstance(raw.get("vpn"), dict) else {}
+            return {"ok": True, "enabled": bool(v.get("enabled", False)), "tunnel": v.get("tunnel", ""),
+                    "when_needed": v.get("mode", "when_needed") == "when_needed"}
+        except Exception as e:
+            return _err(e)
+
+    async def save_vpn(self, enabled: bool, tunnel: str, when_needed: bool) -> dict:
+        try:
+            await asyncio.to_thread(core.save_vpn_settings, core.Path(CONFIG_PATH), bool(enabled), tunnel,
+                                    bool(when_needed))
+            return {"ok": True}
+        except Exception as e:
+            return _err(e)
+
+    async def list_vpn(self) -> dict:
+        """VPN connections already set up on the Deck (Desktop Mode network settings)."""
+        def work():
+            import savesync_vpn
+            return savesync_vpn.list_vpn_connections()
+        try:
+            return {"ok": True, "connections": await asyncio.to_thread(work)}
+        except Exception as e:
+            return _err(e)
+
+    async def test_vpn(self, tunnel: str) -> dict:
+        def work():
+            import savesync_vpn
+            cfg = core.load_config(core.Path(CONFIG_PATH), home=decky.DECKY_USER_HOME)
+            client = core.ServerClient(cfg.server_url, cfg.api_key, 8, ca_cert=cfg.ca_cert,
+                                       allow_insecure_http=cfg.allow_insecure_http)
+            return savesync_vpn.test_connection(core.VpnConfig(enabled=True, tunnel=tunnel.strip()),
+                                                cfg.data_dir, client)
+        try:
+            return {"ok": True, "message": await asyncio.to_thread(work)}
         except Exception as e:
             return _err(e)
 

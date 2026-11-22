@@ -15,7 +15,7 @@ import { FaCloudUploadAlt } from "react-icons/fa";
 import { AddGameSection, drafts, ManageGame, SettingsModal } from "./manage";
 import { startLifecycleHooks } from "./hooks";
 
-type Action = "nothing" | "in_sync" | "upload" | "download" | "conflict" | "error";
+type Action = "nothing" | "in_sync" | "upload" | "download" | "conflict" | "error" | "offline";
 
 interface ServerVersion {
   version: number;
@@ -52,7 +52,7 @@ interface SyncResult {
   error?: string;
 }
 
-const getStatus = callable<[], StatusResponse>("get_status");
+const getStatus = callable<[useVpn: boolean], StatusResponse>("get_status");
 const syncGame = callable<[gameId: string, mode: string], SyncResult>("sync_game");
 const syncAll = callable<[], { ok: boolean; error?: string; results?: SyncResult[] }>("sync_all");
 
@@ -265,10 +265,11 @@ function Content() {
   };
   const openSettings = () => showModal(<SettingsModal onSaved={refresh} />);
 
-  const refresh = async () => {
+  // useVpn: only the Refresh button connects WireGuard; automatic refreshes never do.
+  const refresh = async (useVpn: boolean = false) => {
     setBusy("refresh");
     try {
-      setStatus(await getStatus());
+      setStatus(await getStatus(useVpn));
     } finally {
       setBusy(null);
     }
@@ -350,7 +351,7 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem layout="below" onClick={refresh} disabled={busy !== null}>
+          <ButtonItem layout="below" onClick={() => refresh()} disabled={busy !== null}>
             Retry
           </ButtonItem>
         </PanelSectionRow>
@@ -369,7 +370,7 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem layout="below" onClick={refresh} disabled={busy !== null}>
+          <ButtonItem layout="below" onClick={() => refresh(true)} disabled={busy !== null}>
             {busy === "refresh" ? "Checking…" : "Refresh status"}
           </ButtonItem>
         </PanelSectionRow>

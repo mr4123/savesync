@@ -11,7 +11,8 @@ python tray_icons.py savesync.ico || exit /b 1
 python -m PyInstaller --noconfirm --onefile --windowed --name SaveSync --icon savesync.ico ^
   --add-data "..\shared\savesync_core.py;." ^
   --add-data "..\shared\savesync_detect.py;." ^
-  --hidden-import savesync_core --hidden-import savesync_detect --hidden-import savesync_gui ^
+  --add-data "..\shared\savesync_vpn.py;." ^
+  --hidden-import savesync_core --hidden-import savesync_detect --hidden-import savesync_vpn --hidden-import savesync_gui ^
   --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder ^
   --paths ..\shared ^
   savesync_tray.py || exit /b 1
@@ -19,7 +20,8 @@ python -m PyInstaller --noconfirm --onefile --windowed --name SaveSync --icon sa
 python -m PyInstaller --noconfirm --onefile --console --name savesync-cli --icon savesync.ico ^
   --add-data "..\shared\savesync_core.py;." ^
   --add-data "..\shared\savesync_detect.py;." ^
-  --hidden-import savesync_core --hidden-import savesync_detect ^
+  --add-data "..\shared\savesync_vpn.py;." ^
+  --hidden-import savesync_core --hidden-import savesync_detect --hidden-import savesync_vpn ^
   --paths ..\shared ^
   savesync.py || exit /b 1
 

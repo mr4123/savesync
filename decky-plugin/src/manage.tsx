@@ -11,6 +11,8 @@ import {
   PanelSection,
   PanelSectionRow,
   TextField,
+  ToggleField,
+  DropdownItem,
 } from "@decky/ui";
 import { callable, openFilePicker, toaster } from "@decky/api";
 import type { FileSelectionType } from "@decky/api/dist/types";
@@ -61,6 +63,10 @@ const testConnection = callable<[url: string, key: string, ca: string], Ok & { v
   "test_connection"
 );
 const saveSettings = callable<[url: string, key: string, device: string, ca: string], Ok>("save_settings");
+const getVpn = callable<[], Ok & { enabled?: boolean; tunnel?: string; when_needed?: boolean }>("get_vpn");
+const saveVpn = callable<[enabled: boolean, tunnel: string, whenNeeded: boolean], Ok>("save_vpn");
+const testVpn = callable<[tunnel: string], Ok>("test_vpn");
+const listVpn = callable<[], Ok & { connections?: { name: string; type: string; active: boolean }[] }>("list_vpn");
 const setLocationPath = callable<[gameId: string, index: number, path: string], Ok>("set_location_path");
 const addManualGame = callable<[name: string, gameId: string, locName: string, path: string], Ok & { id?: string }>(
   "add_manual_game"
@@ -101,6 +107,11 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
   const [key, setKey] = useState("");
   const [device, setDevice] = useState("steam-deck");
   const [ca, setCa] = useState("");
+  const [vpnOn, setVpnOn] = useState(false);
+  const [tunnel, setTunnel] = useState("");
+  const [whenNeeded, setWhenNeeded] = useState(true);
+  const [vpnList, setVpnList] = useState<{ name: string; type: string; active: boolean }[] | null>(null);
+  const [vpnListError, setVpnListError] = useState("");
   const [msg, setMsg] = useState("");
 
   useEffect(() => {
@@ -110,6 +121,17 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
         setUrl(c.server_url || "http://");
         setDevice(c.device_name || "steam-deck");
         setCa(c.ca_cert || "");
+      }
+    });
+    listVpn().then((l) => {
+      setVpnList(l.ok ? l.connections ?? [] : []);
+      if (!l.ok) setVpnListError(l.error ?? "");
+    });
+    getVpn().then((v) => {
+      if (v.ok) {
+        setVpnOn(!!v.enabled);
+        setTunnel(v.tunnel || "");
+        setWhenNeeded(v.when_needed !== false);
       }
     });
   }, []);
@@ -125,6 +147,13 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
     if (!r.ok) {
       setMsg(r.error ?? "Could not save");
       return;
+    }
+    if (vpnOn || tunnel.trim()) {
+      const v = await saveVpn(vpnOn, tunnel, whenNeeded);
+      if (!v.ok) {
+        setMsg(`WireGuard: ${v.error}`);
+        return;
+      }
     }
     toast("Settings saved");
     closeModal?.();
@@ -160,6 +189,54 @@ export function SettingsModal({ closeModal, onSaved }: { closeModal?: () => void
           onChange={(e) => setCa(e.target.value)}
           description="Path to the server's certificate, only for https:// with a self-signed certificate"
         />
+        <ToggleField
+          label="Connect VPN for syncs"
+          description="Switches on your existing VPN before syncing and off after"
+          checked={vpnOn}
+          onChange={setVpnOn}
+        />
+        {vpnOn && (
+          <>
+            {vpnList && vpnList.length > 0 ? (
+              <DropdownItem
+                label="VPN connection"
+                rgOptions={vpnList.map((c) => ({
+                  data: c.name,
+                  label: `${c.name}${c.type === "wireguard" ? " (WireGuard)" : ""}${c.active ? " · connected" : ""}`,
+                }))}
+                selectedOption={tunnel}
+                strDefaultLabel="Choose…"
+                onChange={(o) => setTunnel(o.data)}
+              />
+            ) : (
+              <>
+                <DialogBodyText>
+                  {vpnList === null
+                    ? "Looking for VPN connections…"
+                    : `No VPN connections found${vpnListError ? ` (${vpnListError})` : ""}. Add yours in Desktop ` +
+                      "Mode's network settings, or type its name:"}
+                </DialogBodyText>
+                <TextField label="VPN connection name" value={tunnel} onChange={(e) => setTunnel(e.target.value)} />
+              </>
+            )}
+            <ToggleField
+              label="Only when the server isn't reachable directly"
+              description="At home it syncs without the VPN"
+              checked={whenNeeded}
+              onChange={setWhenNeeded}
+            />
+            <DialogButton
+              style={{ marginTop: "8px" }}
+              onClick={async () => {
+                setMsg("Connecting VPN…");
+                const t = await testVpn(tunnel);
+                setMsg(t.ok ? t.message ?? "Works" : `VPN test failed: ${t.error}`);
+              }}
+            >
+              Test VPN
+            </DialogButton>
+          </>
+        )}
         {url.trim().toLowerCase().startsWith("http://") && (
           <DialogBodyText style={{ opacity: 0.7, fontSize: "12px" }}>
             Plain http:// is fine on your home network or a VPN; use https:// anywhere else.

@@ -234,6 +234,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="savesync", description="Sync non-Steam game saves with your SaveSync server.")
     p.add_argument("--config", type=Path, default=default_config_path(), help="config.json path")
     p.add_argument("--json", action="store_true", help="print one JSON object instead of text")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="network timeout in seconds for this run (e.g. a quick check before launching a game)")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
     s = sub.add_parser("status"); s.add_argument("games", nargs="*")
@@ -258,12 +260,16 @@ def main(argv=None) -> int:
                 core.write_example_config(args.config)
                 print(f"Wrote example config: {args.config}\nEdit it, then run: savesync status")
         else:
-            engine = core.SyncEngine(core.load_config(args.config))
-            if args.cmd == "detect":
-                code = cmd_detect(engine, args, args.config)
+            engine = make_engine(args)
+            if args.cmd == "list":
+                code = cmd_list(engine, args)          # local only: no VPN needed
             else:
-                code = {"status": cmd_status, "sync": cmd_sync, "push": cmd_push, "list": cmd_list,
-                        "pull": cmd_pull, "versions": cmd_versions}[args.cmd](engine, args)
+                with engine.vpn(log=print):            # connects WireGuard first if configured and needed
+                    if args.cmd == "detect":
+                        code = cmd_detect(engine, args, args.config)
+                    else:
+                        code = {"status": cmd_status, "sync": cmd_sync, "push": cmd_push,
+                                "pull": cmd_pull, "versions": cmd_versions}[args.cmd](engine, args)
     except core.SyncError as e:
         print(f"Error: {e}")
         if "Config not found" in str(e):
@@ -275,6 +281,13 @@ def main(argv=None) -> int:
     return code
 
 
+def make_engine(args) -> core.SyncEngine:
+    cfg = core.load_config(args.config)
+    if args.timeout:
+        cfg.timeout = max(1, min(args.timeout, 300))
+    return core.SyncEngine(cfg)
+
+
 def main_json(args) -> int:
     """Machine-readable mode: exactly one JSON object on stdout, never prompts."""
     import json
@@ -283,25 +296,33 @@ def main_json(args) -> int:
     except (AttributeError, ValueError):
         pass
     try:
-        engine = core.SyncEngine(core.load_config(args.config))
+        engine = make_engine(args)
         if args.cmd == "list":
             out = list_json(engine)
-        elif args.cmd == "status":
-            out = status_json(engine, [engine.cfg.game(g) for g in args.games] if args.games else engine.cfg.games)
-        elif args.cmd == "sync":
-            games = [engine.cfg.game(g) for g in args.games] if args.games else engine.cfg.games
-            out = run_sync_json(engine, games, "auto")
-        elif args.cmd in ("push", "pull"):
-            out = run_sync_json(engine, [engine.cfg.game(args.game)], args.cmd,
-                                version=getattr(args, "version", None))
-        elif args.cmd == "versions":
-            out = {"ok": True, "versions": engine.client.versions(engine.cfg.game(args.game).id)}
         else:
-            out = {"ok": False, "error": f"'{args.cmd}' has no JSON mode"}
+            # stdout must stay pure JSON, so VPN progress goes to stderr
+            with engine.vpn(log=lambda m: print(m, file=sys.stderr)):
+                out = _json_command(engine, args)
     except core.SyncError as e:
         out = {"ok": False, "error": str(e)}
     print(json.dumps(out, ensure_ascii=False))
     return 0 if out.get("ok") else 1
+
+
+def _json_command(engine: core.SyncEngine, args) -> dict:
+    if args.cmd == "status":
+        out = status_json(engine, [engine.cfg.game(g) for g in args.games] if args.games else engine.cfg.games)
+    elif args.cmd == "sync":
+        games = [engine.cfg.game(g) for g in args.games] if args.games else engine.cfg.games
+        out = run_sync_json(engine, games, "auto")
+    elif args.cmd in ("push", "pull"):
+        out = run_sync_json(engine, [engine.cfg.game(args.game)], args.cmd,
+                            version=getattr(args, "version", None))
+    elif args.cmd == "versions":
+        out = {"ok": True, "versions": engine.client.versions(engine.cfg.game(args.game).id)}
+    else:
+        out = {"ok": False, "error": f"'{args.cmd}' has no JSON mode"}
+    return out
 
 
 if __name__ == "__main__":

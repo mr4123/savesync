@@ -39,9 +39,11 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import stat
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -49,7 +51,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Callable, Optional
 
 __version__ = "0.3.0"
 
@@ -107,6 +109,35 @@ class GameConfig:
         return bool(self.locations[0].name)
 
 
+TUNNEL_NAME_RE = re.compile(r"^[A-Za-z0-9_=+.-]{1,32}$")   # WireGuard for Windows' tunnel-name rule
+VPN_NAME_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")      # NetworkManager names may contain spaces
+
+
+@dataclass
+class VpnConfig:
+    """Bring a WireGuard tunnel up around syncs (see savesync_vpn.py)."""
+    enabled: bool = False
+    tunnel: str = ""                 # existing WireGuard tunnel (Windows) / NetworkManager VPN connection (Linux)
+    mode: str = "when_needed"        # "when_needed": only if the server isn't reachable directly; or "always"
+    connect_timeout: int = 30        # seconds to wait for the server after connecting
+
+
+def parse_vpn(raw) -> VpnConfig:
+    if not isinstance(raw, dict):
+        return VpnConfig()
+    v = VpnConfig(enabled=bool(raw.get("enabled", False)), tunnel=str(raw.get("tunnel", "")).strip(),
+                  mode=str(raw.get("mode", "when_needed")), connect_timeout=int(raw.get("connect_timeout", 30)))
+    if v.mode not in ("when_needed", "always"):
+        raise SyncError("vpn.mode must be \"when_needed\" or \"always\"")
+    if v.enabled:
+        rule = TUNNEL_NAME_RE if os.name == "nt" else VPN_NAME_RE
+        if not rule.match(v.tunnel):
+            raise SyncError("Enter the name of your VPN tunnel, exactly as the WireGuard app shows it"
+                            if os.name == "nt" else "Choose your VPN connection")
+    v.connect_timeout = max(5, min(v.connect_timeout, 180))
+    return v
+
+
 @dataclass
 class Config:
     server_url: str
@@ -121,6 +152,7 @@ class Config:
     allow_insecure_http: bool = False            # allow http:// to non-private addresses
     max_archive_mb: int = DEFAULT_MAX_ARCHIVE_MB
     max_unpacked_mb: int = DEFAULT_MAX_UNPACKED_MB
+    vpn: VpnConfig = field(default_factory=VpnConfig)
 
     def game(self, game_id: str) -> GameConfig:
         for g in self.games:
@@ -223,6 +255,7 @@ def load_config(config_path: Path, home: Optional[str] = None) -> Config:
         allow_insecure_http=bool(raw.get("allow_insecure_http", False)),
         max_archive_mb=int(raw.get("max_archive_mb", DEFAULT_MAX_ARCHIVE_MB)),
         max_unpacked_mb=int(raw.get("max_unpacked_mb", DEFAULT_MAX_UNPACKED_MB)),
+        vpn=parse_vpn(raw.get("vpn")),
     )
 
 
@@ -299,6 +332,18 @@ def save_settings(config_path: Path, server_url: str, api_key: str, device_name:
             raw["ca_cert"] = ca_cert.strip().replace("\\", "/")
         else:
             raw.pop("ca_cert", None)
+    write_raw_config(config_path, raw)
+
+
+def save_vpn_settings(config_path: Path, enabled: bool, tunnel: str, when_needed: bool = True) -> None:
+    """Save the "vpn" block (validated). Keeps connect_timeout if already set."""
+    config_path = Path(config_path)
+    raw = read_raw_config(config_path) if config_path.exists() else {}
+    old = raw.get("vpn") if isinstance(raw.get("vpn"), dict) else {}
+    block = {**old, "enabled": bool(enabled), "tunnel": tunnel.strip(),
+             "mode": "when_needed" if when_needed else "always"}
+    parse_vpn(block)   # raises SyncError on bad input
+    raw["vpn"] = block
     write_raw_config(config_path, raw)
 
 
@@ -649,6 +694,40 @@ def check_server_url(url: str, allow_insecure_http: bool = False) -> None:
             "\"allow_insecure_http\": true in the config if you're sure.")
 
 
+_RESOLVED: dict = {}   # host -> monotonic time of last successful lookup
+
+
+def _resolve_with_timeout(host: str, port: int, timeout: float, base_url: str) -> None:
+    """Python's socket timeout doesn't cover DNS lookups, which can hang for a long
+    time when you're away from the network that knows the server's name. Look the
+    name up on a helper thread and give up after `timeout` seconds."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return                                  # an IP address: nothing to look up
+    except ValueError:
+        pass
+    if time.monotonic() - _RESOLVED.get(host, -1e9) < 60:
+        return
+    result: dict = {}
+
+    def lookup():
+        try:
+            socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            result["ok"] = True
+        except OSError as e:
+            result["err"] = e
+    t = threading.Thread(target=lookup, name="dns", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise SyncError(f"Cannot reach server at {base_url}: looking up '{host}' timed out "
+                        "(not on your home network or VPN?)")
+    if "err" in result:
+        raise SyncError(f"Cannot reach server at {base_url}: can't find '{host}' "
+                        "(not on your home network or VPN?)")
+    _RESOLVED[host] = time.monotonic()
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """urllib re-sends the Authorization header on redirects, even to other hosts."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -680,6 +759,10 @@ class ServerClient:
         self.api_key = api_key
         self.timeout = timeout
         self.max_bytes = max_bytes
+        # After the server proves unreachable, fail the rest of a batch (e.g. checking 10
+        # games) immediately instead of waiting out the timeout once per game.
+        self._unreachable_until = 0.0
+        self._unreachable_msg = ""
         try:
             ctx = ssl.create_default_context(cafile=str(expand_path(ca_cert)) if ca_cert else None)
         except (OSError, ssl.SSLError) as e:
@@ -692,7 +775,20 @@ class ServerClient:
 
     def _request(self, method: str, path: str, *, query: Optional[dict] = None,
                  data: Optional[bytes] = None, headers: Optional[dict] = None,
-                 timeout: Optional[int] = None) -> tuple[int, dict, bytes]:
+                 timeout: Optional[int] = None, fail_fast: bool = True) -> tuple[int, dict, bytes]:
+        if fail_fast and time.monotonic() < self._unreachable_until:
+            raise SyncError(self._unreachable_msg)
+        try:
+            return self._request_once(method, path, query=query, data=data, headers=headers, timeout=timeout)
+        except SyncError as e:
+            if str(e).startswith("Cannot reach server") or str(e).startswith("Timed out"):
+                self._unreachable_until = time.monotonic() + 20
+                self._unreachable_msg = str(e)
+            raise
+
+    def _request_once(self, method: str, path: str, *, query: Optional[dict] = None,
+                      data: Optional[bytes] = None, headers: Optional[dict] = None,
+                      timeout: Optional[int] = None) -> tuple[int, dict, bytes]:
         url = self.base_url + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
@@ -701,6 +797,9 @@ class ServerClient:
         req.add_header("User-Agent", f"savesync/{__version__}")
         for k, v in (headers or {}).items():
             req.add_header(k, v)
+        u = urllib.parse.urlsplit(self.base_url)
+        _resolve_with_timeout(u.hostname or "", u.port or (443 if u.scheme == "https" else 80),
+                              timeout or self.timeout, self.base_url)
         try:
             with self._opener.open(req, timeout=timeout or self.timeout) as resp:
                 body = resp.read(self.max_bytes + 1)
@@ -744,6 +843,16 @@ class ServerClient:
             return json.loads(body)
         except (ValueError, UnicodeDecodeError):
             raise SyncError("Server sent an invalid response (is the URL pointing at SaveSync?)") from None
+
+    def reachable(self, timeout: float = 3) -> bool:
+        """Quick check whether the server answers right now (used to decide on the VPN)."""
+        try:
+            status, _, _ = self._request("GET", "/api/health", timeout=timeout, fail_fast=False)
+            if status == 200:
+                self._unreachable_until = 0.0        # reachable again (e.g. the VPN just connected)
+            return status == 200
+        except SyncError:
+            return False
 
     def health(self) -> dict:
         return self._json("GET", "/api/health")
@@ -890,7 +999,23 @@ class SyncLock:
             self._f = None
 
 
+class _NoVpn:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 class SyncEngine:
+    def vpn(self, log: Optional[Callable[[str], None]] = None):
+        """Context manager that brings the configured WireGuard tunnel up for the
+        duration of a user-initiated operation (no-op when the VPN isn't enabled)."""
+        if not self.cfg.vpn.enabled:
+            return _NoVpn()
+        import savesync_vpn   # imported lazily: only needed when a VPN is configured
+        return savesync_vpn.VpnSession(self.cfg.vpn, self.cfg.data_dir, self.client, log=log)
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.client = ServerClient(cfg.server_url, cfg.api_key, cfg.timeout, ca_cert=cfg.ca_cert,

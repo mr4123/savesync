@@ -13,7 +13,7 @@ If you only need to look something up, the [README](../README.md) is the referen
 5. [Set up the Steam Deck](#5-set-up-the-steam-deck)
 6. [Your first sync](#6-your-first-sync)
 7. [Everyday use](#7-everyday-use) (including the Playnite and Deck prompts)
-8. [Optional: HTTPS](#8-optional-https)
+8. [Optional: HTTPS](#8-optional-https), and [WireGuard while syncing](#8b-optional-wireguard-only-while-syncing)
 9. [Troubleshooting](#9-troubleshooting)
 10. [Updating, backups and uninstalling](#10-updating-backups-and-uninstalling)
 
@@ -455,6 +455,45 @@ If you already run a reverse proxy with a real certificate (Caddy, Traefik, Ngin
 
 ---
 
+## 8b. Optional: your VPN only while syncing
+
+Use this if you reach your server from outside home through a VPN you already have. SaveSync switches that VPN on just before a sync and off right after. At home, where the server answers directly, it leaves the VPN alone. Nothing is imported or copied: SaveSync drives the tunnel or connection you already set up.
+
+### On Windows (official WireGuard app)
+
+1. Check your tunnel is in the WireGuard app and connects when you click **Activate**. Then click **Deactivate**; SaveSync will switch it on when needed.
+2. Click **Start**, type `PowerShell`, right-click it → **Run as administrator**, then:
+   ```powershell
+   cd "C:\path\to\savesync\windows-client"
+   powershell -ExecutionPolicy Bypass -File vpn-setup.ps1
+   ```
+   It lists your WireGuard tunnels, asks which one SaveSync should use, and finishes with *"Done. SaveSync will activate/deactivate your WireGuard tunnel: home"*.
+3. In SaveSync: **Settings…** → under **WireGuard**:
+   1. Tick **Connect WireGuard for syncs, then disconnect**.
+   2. Press **Detect**. It fills in the tunnel name.
+   3. Press **Test WireGuard**. It should say *"…reached the server, and disconnected again. It works."*
+   4. Press **Save**.
+
+### On the Steam Deck
+
+1. Make sure your VPN is set up in Desktop Mode's network settings and connects from the network icon.
+2. In Gaming Mode: **SaveSync → Server settings…** → turn on **Connect VPN for syncs**, and pick your VPN from **VPN connection**.
+3. Press **Test VPN**.
+   - If it says *"…It works."*, press **Save** and you're done.
+   - If it says *"SteamOS isn't letting SaveSync switch your VPN yet"*, go to Desktop Mode, open **Konsole**, and run this once, with your connection's name:
+     ```bash
+     sudo ~/homebrew/plugins/SaveSync/vpn-setup.sh "Your VPN name"
+     ```
+     It should end with *"Test: deck connected and disconnected '…' successfully."* Then go back and press **Test VPN** again, then **Save**.
+
+### What to expect
+
+- **Sync all, the Playnite or Deck "Sync now" prompts, version history and scans** switch the VPN on if needed, do their work, then switch it off. The activity log shows *Connecting VPN… / VPN connected / Disconnecting VPN*.
+- **Away from home,** the tray icon and Deck panel show **"Offline: … connects when you sync"** between syncs. That's normal: background checks never switch the VPN on. **Refresh** / **Check for changes now** do.
+- **Playnite's before-launch check** switches the VPN on too, so starting a linked game away from home takes a few seconds longer. Press **Cancel** in its progress dialog to skip the check and play straight away.
+
+---
+
 ## 9. Troubleshooting
 
 ### Can't reach the server
@@ -480,6 +519,12 @@ The message reads *"Cannot reach server at …"*. Check these in order:
 | *Server could not build the game database* | The server can't reach GitHub. Give it internet access, or see the README for `SAVESYNC_MANIFEST_FILE`. |
 | *Conflict* every time on a game | The two devices aren't tracking the same thing. Check that the game has the **same ID** and **same location names** on both: on the PC, **Edit folders…**; on the Deck, compare it with the scan results. Detected entries match automatically; hand-made ones must use the same game name / ID / location name. |
 | *kept on server only (no folder here): …* | The other device syncs an extra folder for this game that this device doesn't have, such as a config folder. Its files stay safely in the cloud. You can ignore this. |
+| *SaveSync isn't allowed to switch WireGuard on this PC yet* | Run `vpn-setup.ps1` as administrator (step 8b). |
+| *The WireGuard tunnel '…' didn't start* | The name in Settings must match the tunnel you picked in `vpn-setup.ps1`. Press **Detect** to fill it in, or rerun the script if you renamed the tunnel. |
+| *SteamOS isn't letting SaveSync switch your VPN yet* (Deck) | Run `sudo ~/homebrew/plugins/SaveSync/vpn-setup.sh` once (step 8b). If a SteamOS update removed its rule, run it again. |
+| *There's no VPN connection named '…' any more* (Deck) | You renamed or removed the connection. Pick it again in **Server settings…**. |
+| A launch in Playnite waits on *"Checking cloud saves…"* | Press **Cancel** to play now. Without a VPN set up, the check gives up within about 5 seconds when the server is unreachable. |
+| *Connected VPN '…', but the server still isn't reachable* | The tunnel works, but the server isn't reachable through it. Check the tunnel's `AllowedIPs` includes the server's address, and that the Server URL uses that address. |
 | *Can't sync '…': its name isn't valid on every system* | A file name would break on Windows (e.g. it ends with a dot). Add it to that location's **Skip files** list. |
 
 ### Server won't start
@@ -542,10 +587,16 @@ Do this if a device is lost or you think the key leaked.
 ### Uninstalling
 
 - **Server:** `docker compose down`, then delete the folder. Keep `data/` if you want your saves.
-- **Windows:**
-  1. Untick **Start with Windows** and quit from the tray.
-  2. Delete `%LOCALAPPDATA%\Programs\SaveSync`, the Start menu shortcut, and `%APPDATA%\SaveSync`.
-  3. In Playnite, uninstall the extension under **Add-ons → Installed → Generic**.
-- **Deck:** Decky → settings → **Plugins** → SaveSync → **Uninstall**. Then delete `~/homebrew/settings/SaveSync` if you don't want to keep its settings and backups.
+- **Windows:** double-click `windows-client\uninstall.bat`. It:
+  1. Quits SaveSync. It asks you to quit from the tray first, and only force-closes with your OK.
+  2. Removes "Start with Windows", the Start menu shortcut and the programs.
+  3. Offers to remove the WireGuard tasks. Windows asks for administrator permission for this.
+  4. Asks whether to delete your settings and local backups in `%APPDATA%\SaveSync`. The default is to keep them.
+
+  Then, in Playnite, uninstall the extension under **Add-ons → Installed → Generic**.
+- **Deck:**
+  1. If you ran `vpn-setup.sh`, remove its rule first: `sudo ~/homebrew/plugins/SaveSync/vpn-setup.sh --remove`. Your VPN connection itself stays.
+  2. Decky → settings → **Plugins** → SaveSync → **Uninstall**.
+  3. Delete `~/homebrew/settings/SaveSync` if you don't want to keep its settings and backups.
 
 Your game saves themselves are never deleted by uninstalling.

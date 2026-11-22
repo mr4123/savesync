@@ -4,3 +4,4 @@ out/
 SaveSync.zip
 py_modules/savesync_core.py
 py_modules/savesync_detect.py
+py_modules/savesync_vpn.py

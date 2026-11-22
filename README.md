@@ -152,6 +152,14 @@ Build it once with `windows-client\build.bat`. You need [Python 3.10+ from pytho
 
 To run from source instead, double-click `windows-client\SaveSync.bat` (needs `pip install pystray Pillow`).
 
+**To uninstall, run `windows-client\uninstall.bat`.** It:
+1. Quits SaveSync. It asks you to quit from the tray first, and only force-closes with your OK.
+2. Removes "Start with Windows", the Start menu shortcut and the installed programs.
+3. Offers to remove the WireGuard tasks, which needs admin.
+4. Asks before deleting your settings, sync history and local backups (it keeps them by default).
+
+Your game saves and cloud copies are never touched.
+
 **The tray icon:**
 
 | Colour | Meaning |
@@ -217,7 +225,10 @@ See `windows-client/config.example.json`. Use **forward slashes** in paths (or `
 
 If you launch games from [Playnite](https://playnite.link):
 - **When a game closes**, the extension asks whether to sync its saves. Conflicts always ask which copy to keep.
-- **Before a game starts**, it offers to download newer saves from the cloud first. If the server can't be reached, the game just starts.
+- **Before a game starts**, it offers to download newer saves from the cloud first. That check is quick: it waits at most 5 seconds for the server.
+  - **To skip it,** press **Cancel** in its progress dialog and the game starts right away.
+  - **If the server can't be reached** (e.g. you're off your VPN), the game starts and a notification says it wasn't synced.
+- **Every SaveSync progress dialog in Playnite has a Cancel button** that skips that sync.
 
 It does all its work through `savesync-cli.exe`, so it shares the tray app's settings, server and sync lock.
 
@@ -313,6 +324,54 @@ Example Deck config:
 
 `include` and `exclude` are glob patterns matched against the path inside the save folder, or against the bare filename. Leave `include` empty to sync everything.
 
+## 4. VPN: switch your existing VPN on only while syncing (optional)
+
+If you reach your server from outside home through a VPN, SaveSync can switch on the VPN you **already have** when a sync starts, and switch it off when the sync ends. Nothing is imported or copied: on Windows it uses the tunnel in your official WireGuard app, and on the Steam Deck the VPN connection in Desktop Mode's network settings.
+
+**How it behaves:**
+- **Only when needed (the default):** before an action, SaveSync checks whether the server answers directly. At home it does, so the VPN is left alone. Away from home it switches the VPN on first. Untick "Only when the server isn't reachable directly" to use it for every action.
+- **One connection per action:** the VPN stays on for the whole action (Sync all, a Playnite or Deck prompt, version history, a scan), then goes off.
+- **A VPN you switched on yourself is never switched off.**
+- **Shared safely:** the tray app, Playnite and the Deck plugin coordinate, so only the last one using the VPN switches it off. A crashed process's leftover connection is cleaned up by the next sync.
+- **Background checks never switch it on:** the tray's 15-minute check, the Deck panel's automatic check, and the Deck's launch warning. Away from home those show **"Offline: … connects when you sync"**. The Refresh / Check for changes now buttons do switch it on.
+
+**Windows (official WireGuard app):**
+1. Make sure your tunnel is imported in the WireGuard app. Note its name as shown there, e.g. `home`.
+2. Open PowerShell **as administrator** in `windows-client` and run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File vpn-setup.ps1
+   ```
+   It lists the tunnels in your WireGuard app, asks which one to use, and creates two scheduled tasks for your user:
+   - **"SaveSync VPN Up"** runs `wireguard.exe /installtunnelservice "<WireGuard's own stored copy of that tunnel>"`
+   - **"SaveSync VPN Down"** runs `wireguard.exe /uninstalltunnelservice <name>`
+
+   These run the same commands the WireGuard app uses for Activate and Deactivate. Switching a tunnel on or off needs admin rights, and the tasks let SaveSync do it without a UAC prompt each time. They can only switch that one tunnel.
+3. In SaveSync, open **Settings → WireGuard**:
+   1. Tick **Connect WireGuard for syncs**.
+   2. Press **Detect**, which fills in the tunnel the script set up, or type the name yourself.
+   3. Press **Test WireGuard**, then **Save**.
+
+To undo it, run `vpn-setup.ps1 -Remove` as administrator (`uninstall.bat` offers this too). Your tunnel isn't touched.
+
+**Steam Deck (VPN in Desktop Mode's network settings):**
+1. Open the SaveSync panel → **Server settings…** → turn on **Connect VPN for syncs**.
+2. Pick your connection from the list. It shows the WireGuard and VPN connections SteamOS's network manager already has.
+3. Press **Test VPN**, then **Save**.
+
+If the test says *"SteamOS isn't letting SaveSync switch your VPN yet"*, go to Desktop Mode, open Konsole, and run this once:
+```bash
+sudo ~/homebrew/plugins/SaveSync/vpn-setup.sh "Your VPN name"
+```
+It adds a polkit rule letting the `deck` user switch network connections, then tests it with your connection. The Decky plugin runs outside your desktop session, which is why it's needed; from the desktop your user can already do this. It doesn't change your VPN connection. Remove the rule with `--remove`.
+
+**Config file** (written by the settings screens):
+
+```json
+"vpn": {"enabled": true, "tunnel": "home", "mode": "when_needed", "connect_timeout": 30}
+```
+
+`tunnel` is the WireGuard tunnel name on Windows, or the network connection name on the Deck (spaces allowed). `mode` is `"when_needed"` or `"always"`. `connect_timeout` is how long to wait for the server after switching on, in seconds.
+
 ## First-time setup for a game that already has saves on both devices
 
 The first sync on a device whose saves differ from the cloud is treated as a conflict on purpose. Pick the device with the progress you want to keep and run `push` there (on the Deck, use **Keep Deck saves**). Then sync the other device: run `pull` (or press **Use cloud saves**), since its saves differ from the cloud too. After that first round, normal syncs just upload or download.
@@ -330,6 +389,7 @@ What protects what:
 | Zip bombs and huge responses | Size limits on the server (`SAVESYNC_MAX_UPLOAD_MB`, `SAVESYNC_MAX_UNPACKED_MB`) and the clients (`max_archive_mb`, `max_unpacked_mb` in the config) |
 | A corrupt download clobbering saves | Archives are unpacked and CRC-checked into a private staging folder before any local file is touched, and the current saves are backed up first |
 | A tampered game database pointing outside your folders | Entries containing `..`, `~` or `:` are dropped on the server and again on the client. Detection only ever *suggests* games; nothing is added without you picking it |
+| SaveSync switching your VPN | **Windows:** two scheduled tasks run only WireGuard's own Activate/Deactivate commands for one already-imported tunnel. They can't load another config or run anything else. **Deck:** an optional polkit rule lets the `deck` user switch network connections, which it can already do from the desktop. Remove them with `vpn-setup.ps1 -Remove` / `vpn-setup.sh --remove`. |
 | Other local users reading your key | `config.json`, `state.json`, backups and staging are created owner-only (`0600`/`0700`) on Linux and the Deck. On Windows they live in your per-user `%APPDATA%` |
 | The server container being used as a foothold | It runs as your uid (not root), with a read-only filesystem, all capabilities dropped, `no-new-privileges`, and memory/process limits. Interactive API docs are disabled |
 

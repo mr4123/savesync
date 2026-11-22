@@ -88,6 +88,10 @@ class Worker:
         self.on_busy(True)
         self.tasks.put((fn, done, fail))
 
+    def post_ui(self, fn: Callable[[], None]) -> None:
+        """Run fn on the Tk thread, in order with task results (callable from the worker thread)."""
+        self.results.put(("ui", fn))
+
     def _loop(self) -> None:
         while True:
             fn, done, fail = self.tasks.get()
@@ -99,7 +103,11 @@ class Worker:
     def _poll(self) -> None:
         try:
             while True:
-                done, fail, value, err = self.results.get_nowait()
+                item = self.results.get_nowait()
+                if item[0] == "ui":
+                    item[1]()
+                    continue
+                done, fail, value, err = item
                 self.pending -= 1
                 try:
                     if err is not None:
@@ -171,6 +179,10 @@ class SettingsDialog(Dialog):
         self.device = tk.StringVar(value=raw.get("device_name") or socket.gethostname().lower())
         self.ca_cert = tk.StringVar(value=raw.get("ca_cert", ""))
         self.allow_http = bool(raw.get("allow_insecure_http", False))
+        vpn = raw.get("vpn") if isinstance(raw.get("vpn"), dict) else {}
+        self.vpn_on = tk.BooleanVar(value=bool(vpn.get("enabled", False)))
+        self.vpn_tunnel = tk.StringVar(value=vpn.get("tunnel", ""))
+        self.vpn_when_needed = tk.BooleanVar(value=vpn.get("mode", "when_needed") == "when_needed")
         self.show_key = tk.BooleanVar(value=False)
 
         rows = [("Server URL", self.url, "e.g. http://192.168.1.50:8420"),
@@ -195,14 +207,33 @@ class SettingsDialog(Dialog):
                   style="Muted.TLabel").grid(row=8, column=1, sticky="w")
         self.body.columnconfigure(1, weight=1)
         self.result = ttk.Label(self.body, text="", wraplength=420)
-        self.result.grid(row=10, column=0, columnspan=3, sticky="w", pady=(PAD, 0))
+        self.result.grid(row=20, column=0, columnspan=3, sticky="w", pady=(PAD, 0))
+
+        ttk.Label(self.body, text="WireGuard", style="Heading.TLabel").grid(
+            row=12, column=0, columnspan=3, sticky="w", pady=(PAD * 2, 0))
+        ttk.Checkbutton(self.body, text="Connect WireGuard for syncs, then disconnect", variable=self.vpn_on).grid(
+            row=13, column=0, columnspan=3, sticky="w", pady=(PAD / 2, 0))
+        ttk.Label(self.body, text="Tunnel").grid(row=14, column=0, sticky="w", pady=(PAD / 2, 0))
+        tunnel_row = ttk.Frame(self.body)
+        tunnel_row.grid(row=14, column=1, sticky="w", pady=(PAD / 2, 0))
+        ttk.Entry(tunnel_row, textvariable=self.vpn_tunnel, width=24).pack(side="left")
+        ttk.Button(tunnel_row, text="Detect", command=self.detect_vpn).pack(side="left", padx=(PAD, 0))
+        ttk.Button(self.body, text="Test WireGuard", command=self.test_vpn).grid(row=14, column=2, padx=(PAD, 0),
+                                                                                pady=(PAD / 2, 0))
+        ttk.Checkbutton(self.body, text="Only when the server isn't reachable directly (e.g. away from home)",
+                        variable=self.vpn_when_needed).grid(row=15, column=0, columnspan=3, sticky="w",
+                                                            pady=(PAD / 2, 0))
+        ttk.Label(self.body, text="Uses the tunnel already in your WireGuard app (name as shown there). "
+                                  "One-time setup: run vpn-setup.ps1 as administrator. "
+                                  "Background checks never connect the VPN.",
+                  style="Muted.TLabel", wraplength=420).grid(row=16, column=0, columnspan=3, sticky="w")
         if url_is_http(self.url.get()):
             ttk.Label(self.body, text="Plain http:// is fine on your home network or a VPN. Anyone on the same "
                                       "network can read the API key, so use https:// for anything else.",
                       style="Muted.TLabel", wraplength=420).grid(row=9, column=0, columnspan=3, sticky="w",
                                                                  pady=(PAD, 0))
         self.config_label = ttk.Label(self.body, text=f"Config file: {app.config_path}", style="Muted.TLabel")
-        self.config_label.grid(row=11, column=0, columnspan=3, sticky="w", pady=(PAD, 0))
+        self.config_label.grid(row=21, column=0, columnspan=3, sticky="w", pady=(PAD, 0))
         self.buttons(("Test connection", self.test, False), ("Cancel", self.destroy, False),
                      ("Save", self.save, True))
         self.show_modal()
@@ -234,10 +265,51 @@ class SettingsDialog(Dialog):
                 self.result.configure(text=f"Failed: {e}", style="Bad.TLabel")
         self.app.worker.submit(work, done, fail)
 
+    def detect_vpn(self) -> None:
+        def work():
+            import savesync_vpn
+            return savesync_vpn.windows_configured_tunnel()
+
+        def done(name):
+            if not self.winfo_exists():
+                return
+            if name:
+                self.vpn_tunnel.set(name)
+                self.vpn_on.set(True)
+                self.result.configure(text=f"Found: vpn-setup.ps1 was set up for your '{name}' tunnel.",
+                                      style="Ok.TLabel")
+            else:
+                self.result.configure(text="Not set up yet: run vpn-setup.ps1 as administrator once, then Detect.",
+                                      style="Bad.TLabel")
+        self.app.worker.submit(work, done)
+
+    def test_vpn(self) -> None:
+        url, key, ca = self.url.get().strip(), self.key.get().strip(), self.ca_cert.get().strip() or None
+        tunnel = self.vpn_tunnel.get().strip()
+        self.result.configure(text="Connecting WireGuard…", style="TLabel")
+
+        def work():
+            import savesync_vpn
+            client = core.ServerClient(url, key, timeout=8, ca_cert=ca, allow_insecure_http=self.allow_http)
+            return savesync_vpn.test_connection(core.VpnConfig(enabled=True, tunnel=tunnel),
+                                                self.app.config_path.parent, client)
+
+        def done(msg):
+            if self.winfo_exists():
+                self.result.configure(text=msg, style="Ok.TLabel")
+
+        def fail(e):
+            if self.winfo_exists():
+                self.result.configure(text=f"WireGuard test failed: {e}", style="Bad.TLabel")
+        self.app.worker.submit(work, done, fail)
+
     def save(self) -> None:
         try:
             core.save_settings(self.app.config_path, self.url.get(), self.key.get(), self.device.get(),
                                ca_cert=self.ca_cert.get())
+            if self.vpn_on.get() or self.vpn_tunnel.get().strip():
+                core.save_vpn_settings(self.app.config_path, self.vpn_on.get(), self.vpn_tunnel.get(),
+                                       self.vpn_when_needed.get())
         except core.SyncError as e:
             self.result.configure(text=str(e), style="Bad.TLabel")
             return
@@ -511,7 +583,8 @@ class ScanDialog(Dialog):
 
     def _scan(self):
         engine = self.app.engine
-        manifest = detect.fetch_manifest(engine.cfg, engine.client, log=lambda m: None)
+        with engine.vpn():
+            manifest = detect.fetch_manifest(engine.cfg, engine.client, log=lambda m: None)
         contexts, steam_ids = detect.default_contexts(detect_cfg=engine.cfg.detect)
         return detect.detect(manifest, contexts, steam_ids, [g.id for g in engine.cfg.games]), len(contexts)
 
@@ -616,7 +689,10 @@ class VersionsDialog(Dialog):
         self.buttons(("Open local backups", self.open_backups, False), ("Close", self.destroy, False),
                      ("Restore selected", self.restore, True))
         self.show_modal()
-        self.app.worker.submit(lambda: app.engine.client.versions(game.id), self._loaded)
+        def load():
+            with app.engine.vpn():
+                return app.engine.client.versions(game.id)
+        self.app.worker.submit(load, self._loaded)
 
     def _loaded(self, versions):
         if not self.winfo_exists():
@@ -657,12 +733,14 @@ class App(tk.Tk):
         self.statuses: dict[str, dict] = {}
         # Called with self.statuses whenever a game's status changes (used by the tray icon).
         self.status_listeners: list[Callable[[dict], None]] = []
+        self._log_q: "queue.Queue[str]" = queue.Queue()   # messages from the worker thread
         self.title(APP_NAME)
         self.geometry("1080x660")
         self.minsize(820, 480)
         self._setup_style()
         self.worker = Worker(self, self._set_busy)
         self._build()
+        self.after(200, self._drain_log_queue)
         self.after(50, self.reload)
 
     # ---- look & feel ---------------------------------------------------
@@ -690,7 +768,7 @@ class App(tk.Tk):
         top.pack(fill="x")
         self.btn_sync_all = ttk.Button(top, text="⟳  Sync all", style="Accent.TButton", command=self.sync_all)
         self.btn_sync_all.pack(side="left")
-        self.btn_refresh = ttk.Button(top, text="Refresh", command=self.refresh)
+        self.btn_refresh = ttk.Button(top, text="Refresh", command=lambda: self.refresh(use_vpn=True))
         self.btn_refresh.pack(side="left", padx=(PAD, 0))
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=PAD * 1.5)
         self.btn_scan = ttk.Button(top, text="Scan for games…", command=self.scan)
@@ -769,6 +847,18 @@ class App(tk.Tk):
 
     # ---- helpers -------------------------------------------------------
     def log(self, text: str, tag: str = "") -> None:
+        self._flush_log_queue()   # keep worker-thread messages (e.g. WireGuard) in order
+        self._write_log(text, tag)
+
+    def _flush_log_queue(self) -> None:
+        q = getattr(self, "_log_q", None)
+        while q is not None:
+            try:
+                self._write_log(q.get_nowait(), "muted")
+            except queue.Empty:
+                break
+
+    def _write_log(self, text: str, tag: str = "") -> None:
         self.logbox.configure(state="normal")
         self.logbox.insert("end", time.strftime("%H:%M:%S  "), "muted")
         self.logbox.insert("end", text + "\n", tag)
@@ -802,7 +892,7 @@ class App(tk.Tk):
         return [g for g in self.engine.cfg.games if g.id in ids]
 
     # ---- loading & status ---------------------------------------------
-    def reload(self, select: Optional[str] = None) -> None:
+    def reload(self, select: Optional[str] = None, use_vpn: bool = False) -> None:
         try:
             cfg = core.load_config(self.config_path)
         except core.SyncError as e:
@@ -832,12 +922,14 @@ class App(tk.Tk):
         if select and select in known:
             self.tree.selection_set(select)
             self.tree.see(select)
-        self.refresh()
+        self.refresh(use_vpn=use_vpn)
 
     def _render_row(self, gid: str) -> None:
         s = self.statuses.get(gid)
         if s is None:
             values, tag = (STATUS_STYLE["checking"][0], "", "", ""), "muted"
+        elif s.get("action") == "error" and s.get("offline"):
+            values, tag = ("Offline: WireGuard connects when you sync", "", "", ""), "muted"
         elif s.get("action") == "error":
             values, tag = (f"Error: {s.get('error', '')}", "", "", ""), "bad"
         else:
@@ -850,16 +942,41 @@ class App(tk.Tk):
         if self.tree.exists(gid):
             self.tree.item(gid, values=values, tags=(tag,))
 
-    def refresh(self) -> None:
+    def refresh(self, use_vpn: bool = False) -> None:
+        """Re-check every game. use_vpn=True for user-initiated checks: connects
+        WireGuard first if it's configured and the server isn't reachable directly."""
         if not self.engine:
             return
-        engine = self.engine
+        session = self._vpn_begin(self.engine) if use_vpn else None
+        self._queue_status_checks(self.engine)
+        self._vpn_end(session)
+
+    # VPN sessions span several worker tasks; the worker runs tasks in order on one thread.
+    def _vpn_begin(self, engine: core.SyncEngine):
+        if not engine.cfg.vpn.enabled:
+            return None
+        session = engine.vpn(log=lambda m: self.worker.post_ui(lambda: self.log(m, "muted")))
+        self.worker.submit(session.__enter__, lambda _: None,
+                           lambda e: self.log(f"WireGuard: {e}", "bad"))
+        return session
+
+    def _vpn_end(self, session) -> None:
+        if session is not None:
+            self.worker.submit(lambda: session.__exit__(None, None, None), lambda _: None,
+                               lambda e: self.log(f"WireGuard: couldn't disconnect: {e}", "bad"))
+
+    def _drain_log_queue(self) -> None:
+        self._flush_log_queue()
+        self.after(200, self._drain_log_queue)
+
+    def _queue_status_checks(self, engine: core.SyncEngine) -> None:
         for g in engine.cfg.games:
             def work(g=g):
                 try:
                     return g.id, engine.status(g)
                 except core.SyncError as e:
-                    return g.id, {"action": "error", "error": str(e)}
+                    offline = engine.cfg.vpn.enabled and "Cannot reach server" in str(e)
+                    return g.id, {"action": "error", "error": str(e), "offline": offline}
 
             def done(r):
                 gid, s = r
@@ -951,6 +1068,7 @@ class App(tk.Tk):
         if not engine:
             return
         results: list[dict] = []
+        session = self._vpn_begin(engine)
         for i, g in enumerate(games):
             def work(g=g):
                 try:
@@ -966,12 +1084,14 @@ class App(tk.Tk):
                 self.log(f"{r['name']}: {r['message']}", tag)
                 results.append(r)
                 if last:
-                    self.refresh()
                     if summary:
                         self._summarize(results)
                     if on_done:
                         on_done(results)
             self.worker.submit(work, done)
+        if games:
+            self._queue_status_checks(engine)   # still inside the VPN session
+        self._vpn_end(session)
 
     def _summarize(self, results: list[dict]) -> None:
         conflicts = [r["name"] for r in results if r["action"] == "conflict"]

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Threading;
 using Playnite.SDK;
 
 namespace SaveSyncPlaynite
@@ -50,9 +51,17 @@ namespace SaveSyncPlaynite
         [DataMember(Name = "results")] public List<CliSyncResult> Results { get; set; }
         [DataMember(Name = "games")] public List<CliGame> Games { get; set; }
 
+        /// <summary>True when the user pressed Cancel ("skip") in the progress dialog.</summary>
+        public bool Skipped { get; set; }
+
         public static CliResult Fail(string error)
         {
             return new CliResult { Ok = false, Error = error };
+        }
+
+        public static CliResult Skip()
+        {
+            return new CliResult { Ok = false, Skipped = true, Error = "Skipped" };
         }
 
         public static CliResult Parse(string json)
@@ -106,7 +115,8 @@ namespace SaveSyncPlaynite
             return DefaultLocations().FirstOrDefault(File.Exists);
         }
 
-        public CliResult Run(IEnumerable<string> args, int timeoutSeconds, string overridePath = null)
+        public CliResult Run(IEnumerable<string> args, int timeoutSeconds, string overridePath = null,
+                             CancellationToken cancel = default(CancellationToken))
         {
             var exe = Resolve(overridePath);
             if (exe == null)
@@ -134,10 +144,19 @@ namespace SaveSyncPlaynite
                 {
                     var stdout = p.StandardOutput.ReadToEndAsync();
                     var stderr = p.StandardError.ReadToEndAsync();
-                    if (!p.WaitForExit(timeoutSeconds * 1000))
+                    var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+                    while (!p.WaitForExit(200))
                     {
-                        try { p.Kill(); } catch (Exception) { }
-                        return CliResult.Fail("SaveSync took too long to respond (is the server reachable?)");
+                        if (cancel.IsCancellationRequested)
+                        {
+                            KillTree(p);
+                            return CliResult.Skip();
+                        }
+                        if (DateTime.UtcNow > deadline)
+                        {
+                            KillTree(p);
+                            return CliResult.Fail("SaveSync took too long to respond (not on your home network or VPN?)");
+                        }
                     }
                     var output = (stdout.Result ?? "").Trim();
                     var result = output.Length > 0 ? CliResult.Parse(output) : null;
@@ -156,6 +175,29 @@ namespace SaveSyncPlaynite
                 logger.Error(e, "Failed to run SaveSync CLI");
                 return CliResult.Fail("Couldn't run savesync-cli.exe: " + e.Message);
             }
+        }
+
+        /// <summary>savesync-cli.exe is a PyInstaller one-file program: a small launcher that
+        /// starts the real process as a child. Killing only the launcher would leave the child
+        /// running, so end the whole tree.</summary>
+        private static void KillTree(Process p)
+        {
+            try
+            {
+                if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                {
+                    using (var tk = Process.Start(new ProcessStartInfo("taskkill", "/PID " + p.Id + " /T /F")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    }))
+                    {
+                        tk.WaitForExit(5000);
+                    }
+                }
+                if (!p.HasExited) p.Kill();
+            }
+            catch (Exception) { }
         }
 
         private static string Quote(string a)

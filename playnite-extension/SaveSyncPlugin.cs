@@ -125,12 +125,26 @@ namespace SaveSyncPlaynite
                     return;
                 }
                 CliResult status = null;
-                OnUi(() => status = RunWithProgress("Checking cloud saves for " + game.Name + "…", 60, "status", id));
-                if (status == null || !status.Ok || status.Games == null || status.Games.Count == 0)
+                OnUi(() => status = RunWithProgress(
+                    "Checking cloud saves for " + game.Name + "…  (Cancel to play now)", 20, true,
+                    "--timeout", "5", "status", id));
+                if (status == null || status.Skipped)
                 {
+                    return;   // the user chose to play without checking
+                }
+                if (!status.Ok || status.Games == null || status.Games.Count == 0)
+                {
+                    Notify(id, game.Name + ": couldn't check cloud saves, so the game started without syncing. " +
+                                (status.Error ?? ""), false);
                     return;   // offline or not set up: never block playing
                 }
                 var st = status.Games[0];
+                if (st.Action == "error")
+                {
+                    Notify(id, game.Name + ": couldn't check cloud saves, so the game started without syncing. " +
+                                st.Label, false);
+                    return;
+                }
                 if (st.Action == "download")
                 {
                     var download = new MessageBoxOption("Download, then play", true, false);
@@ -143,7 +157,7 @@ namespace SaveSyncPlaynite
                         "SaveSync", MessageBoxImage.Question, new List<MessageBoxOption> { download, play, cancel }));
                     if (choice == download)
                     {
-                        if (!SyncAndReport(game.Name, id, "pull"))
+                        if (SyncAndReport(game.Name, id, "pull") == false)   // null = skipped: just play
                         {
                             args.CancelStartup = !AskPlayAnyway(game.Name);
                         }
@@ -167,7 +181,7 @@ namespace SaveSyncPlaynite
                         "SaveSync", MessageBoxImage.Warning, new List<MessageBoxOption> { useCloud, keepPc, play, cancel }));
                     if (choice == useCloud || choice == keepPc)
                     {
-                        if (!SyncAndReport(game.Name, id, choice == useCloud ? "pull" : "push"))
+                        if (SyncAndReport(game.Name, id, choice == useCloud ? "pull" : "push") == false)
                         {
                             args.CancelStartup = !AskPlayAnyway(game.Name);
                         }
@@ -198,12 +212,19 @@ namespace SaveSyncPlaynite
         // ------------------------------------------------------------------
 
         /// <summary>Runs sync/push/pull for one game and tells the user what happened.
-        /// Returns true when the saves on this PC are now in a known-good state.</summary>
-        private bool SyncAndReport(string name, string id, string mode)
+        /// Returns true when the saves on this PC are in a known-good state, false on failure,
+        /// and null when the user skipped it with Cancel.</summary>
+        private bool? SyncAndReport(string name, string id, string mode)
         {
             CliResult r = null;
             var verb = mode == "pull" ? "Downloading" : mode == "push" ? "Uploading" : "Syncing";
-            OnUi(() => r = RunWithProgress(verb + " " + name + " saves…", 300, mode, id));
+            OnUi(() => r = RunWithProgress(verb + " " + name + " saves…  (Cancel to skip)", 300, true, mode, id));
+            if (r != null && r.Skipped)
+            {
+                Notify(id, name + ": sync skipped. Sync later from the game's right-click menu → SaveSync, " +
+                           "or from the SaveSync tray icon.", false);
+                return null;
+            }
             if (r == null || r.Results == null || r.Results.Count == 0)
             {
                 Notify(id, name + ": " + (r == null ? "sync failed" : r.Error), true);
@@ -226,7 +247,7 @@ namespace SaveSyncPlaynite
             }
         }
 
-        private bool ResolveConflict(string name, string id, CliSyncResult res)
+        private bool? ResolveConflict(string name, string id, CliSyncResult res)
         {
             var keepPc = new MessageBoxOption("Keep this PC's saves (upload)", true, false);
             var useCloud = new MessageBoxOption("Use cloud saves (download)");
@@ -252,7 +273,12 @@ namespace SaveSyncPlaynite
         private void SyncAll()
         {
             CliResult r = null;
-            OnUi(() => r = RunWithProgress("Syncing all SaveSync games…", 900, "sync"));
+            OnUi(() => r = RunWithProgress("Syncing all SaveSync games…  (Cancel to skip)", 900, true, "sync"));
+            if (r != null && r.Skipped)
+            {
+                Notify("all", "Sync all skipped.", false);
+                return;
+            }
             if (r == null || r.Results == null)
             {
                 Notify("all", "Sync failed: " + (r == null ? "unknown error" : r.Error), true);
@@ -272,13 +298,15 @@ namespace SaveSyncPlaynite
             Notify("all", "Sync complete: " + up + " uploaded, " + down + " downloaded.", false);
         }
 
-        private CliResult RunWithProgress(string text, int timeoutSeconds, params string[] args)
+        /// <summary>Runs the CLI behind Playnite's progress dialog. With cancelable=true the dialog
+        /// has a Cancel button that stops the CLI and returns a result with Skipped=true.</summary>
+        private CliResult RunWithProgress(string text, int timeoutSeconds, bool cancelable, params string[] args)
         {
             CliResult result = null;
             PlayniteApi.Dialogs.ActivateGlobalProgress(a =>
             {
-                result = Cli.Run(args, timeoutSeconds);
-            }, new GlobalProgressOptions(text, false) { IsIndeterminate = true });
+                result = Cli.Run(args, timeoutSeconds, null, a.CancelToken);
+            }, new GlobalProgressOptions(text, cancelable) { IsIndeterminate = true });
             if (result != null && !result.Ok && result.Results == null && result.Games == null)
             {
                 logger.Warn("SaveSync: " + result.Error);
