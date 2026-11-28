@@ -3,6 +3,7 @@
 # Decky > Developer > Install Plugin from ZIP.
 set -euo pipefail
 cd "$(dirname "$0")"
+mkdir -p py_modules   # not in git (its files are copied in here), so a fresh clone doesn't have it
 cp ../shared/savesync_core.py ../shared/savesync_detect.py ../shared/savesync_vpn.py py_modules/
 npm install
 npm run build
